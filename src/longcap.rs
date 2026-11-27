@@ -100,12 +100,13 @@ pub struct LongCap {
     area_w: i32,
     area_h: i32,
     target_hwnd: HWND,
-    dismiss_time: i32,
     first_check: bool,
     start_y: i32,
     start_x: i32,
     end_x: i32,
     cap_started: bool,
+    /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
+    cap_timer_pending: bool,
 }
 
 pub fn create() -> Option<HWND> {
@@ -141,12 +142,12 @@ pub fn create() -> Option<HWND> {
         area_w: 0,
         area_h: 0,
         target_hwnd: HWND::default(),
-        dismiss_time: 0,
         first_check: true,
         start_y: -1,
         start_x: 999999,
         end_x: -1,
         cap_started: false,
+        cap_timer_pending: false,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -175,6 +176,23 @@ impl LongCap {
     fn invalidate_all(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn invalidate_rect_screen(&self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        // bar 的坐标是窗口局部坐标；分层窗口铺满虚拟屏，ox/oy 即原点
+        let _ = (r, self.ox, self.oy);
+        unsafe {
+            let rc = RECT {
+                left: r.x,
+                top: r.y,
+                right: r.x + r.w,
+                bottom: r.y + r.h,
+            };
+            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
         }
     }
 
@@ -242,27 +260,6 @@ impl LongCap {
                         &Rect::new(0, 0, res.w, res.h),
                     );
                 }
-            }
-
-            // 提示文字
-            let text_opt = if self.dismiss_time > 2 {
-                Some(t(crate::app::lang(), "reachBottom"))
-            } else if self.img_result.as_ref().map(|r| r.h > 20000).unwrap_or(false) {
-                Some(t(crate::app::lang(), "tooLong"))
-            } else {
-                None
-            };
-            if let Some(text) = text_opt {
-                let font = gfx::text_font(13.0 * s, false, false);
-                let (tw, _) = gfx::measure_text(text, &font, true);
-                let w = tw as i32 + (16.0 * s) as i32;
-                let cx = m.center().x;
-                let by = m.bottom();
-                let r = Rect::new(cx - w / 2, by - (36.0 * s) as i32, w, (30.0 * s) as i32);
-                g.fill_rect(gfx::argb(180, 0, 0, 0), &r);
-                let p2 = Pen::new(0xFFFF_FFFF, 1.0 * s);
-                g.draw_rect_i(&p2, &r);
-                g.draw_text(text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
             }
 
             // "开始" 圆形提示
@@ -539,7 +536,6 @@ impl LongCap {
         // 手动滚动模式：不抢焦点、不自动发滚轮，只安装全局钩子监听用户滚轮。
         // 焦点留给目标窗口，用户滚哪里就滚哪个窗口。
         self.first_check = true;
-        self.dismiss_time = 0;
         let hook_area = RECT {
             left: self.area_x,
             top: self.area_y,
@@ -550,6 +546,7 @@ impl LongCap {
         self.invalidate_all();
     }
 
+    #[allow(dead_code)]
     fn stop_cap(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
@@ -614,8 +611,7 @@ impl LongCap {
         };
         let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
         if y == 0 {
-            // 手动滚动：不自动停止，只累计"没变化"次数用于在界面上提示已触底
-            self.dismiss_time += 1;
+            // 手动滚动：没有新内容就什么都不做（不提示、不停止，由用户自己决定何时保存）
             return;
         }
         let result = self.img_result.as_ref().unwrap();
@@ -628,9 +624,6 @@ impl LongCap {
         img2.blit_to(new_img.hdc, 0, paint_start, &src);
         self.img1 = Some(img2);
         self.img_result = Some(new_img);
-        if self.img_result.as_ref().unwrap().h > 20000 {
-            self.stop_cap();
-        }
         self.invalidate_all();
     }
 
@@ -791,6 +784,29 @@ impl Handler for LongCap {
                         }
                         return LRESULT(0);
                     }
+                    // 工具条按钮悬停反馈（与普通截图一致：悬停时底色变 HOVER_BG、光标变手型）
+                    if self.bar.is_some() {
+                        let idx = self.bar.as_ref().unwrap().item_at(x, y, Point::new(0, 0));
+                        let changed = self.bar.as_ref().unwrap().hover != idx;
+                        if changed {
+                            if let Some(bar) = self.bar.as_mut() {
+                                bar.hover = idx;
+                            }
+                            if let Some(bar) = self.bar.as_ref() {
+                                let r = bar.rect().adjusted(-2, -2, 2, 2);
+                                self.invalidate_rect_screen(r);
+                            }
+                        }
+                        if idx >= 0 {
+                            self.cursor = Cursor::Hand;
+                            window::apply_cursor(self.cursor);
+                            return LRESULT(0);
+                        }
+                        if changed {
+                            self.cursor = Cursor::Arrow;
+                            window::apply_cursor(self.cursor);
+                        }
+                    }
                     if self.state == ST_CAPLONG && !self.cap_started {
                         // "开始" 提示跟随鼠标
                         let inside = self.mask.contains(Point::new(x, y));
@@ -915,10 +931,13 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_APP_SCROLL => {
-                    // 用户滚动了滚轮：等目标窗口完成滚动后再抓一帧
-                    if self.cap_started {
-                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
-                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 120, None);
+                    // 用户滚动了滚轮：节流抓帧。
+                    // 之前每次滚轮都 KillTimer + SetTimer（防抖），连续滚动时定时器被无限
+                    // 重置、一帧都抓不到。现在若已有定时器在等待就不动它，
+                    // 保证每 90ms 至少抓一帧（即使滚得很快）。
+                    if self.cap_started && !self.cap_timer_pending {
+                        self.cap_timer_pending = true;
+                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 90, None);
                     }
                     LRESULT(0)
                 }
@@ -937,6 +956,7 @@ impl Handler for LongCap {
                     }
                     if wp.0 == TIMER_STEP + 1 {
                         let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
+                        self.cap_timer_pending = false;
                         self.cap_step();
                     }
                     LRESULT(0)
