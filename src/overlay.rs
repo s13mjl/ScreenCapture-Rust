@@ -52,6 +52,7 @@ pub struct Overlay {
     pixel_info: bool,
     pi_rect: Rect,
     pi_cursor: Point,
+    pi_dirty: Rect,
     hover_timer_on: bool,
     last_mask: Rect,
     last_text_rect: Rect,
@@ -64,6 +65,8 @@ pub struct Overlay {
     logged_first_frame: bool,
     auto_step: i32,
     auto_dir: String,
+    auto_visited: Vec<Rect>,
+    trace: Vec<String>,
 }
 
 pub fn create() -> Option<HWND> {
@@ -84,6 +87,9 @@ impl Overlay {
         };
 
         // 预生成变暗背景（黑色 120/255 覆盖后的不透明图）
+        if let Ok(path) = std::env::var("SC_DUMP_BG") {
+            let _ = crate::win32::gdi::save_png(&path, &bg, 6);
+        }
         let canvas = Canvas::new(bg);
 
         let ov = Overlay {
@@ -107,6 +113,7 @@ impl Overlay {
             pixel_info: true,
             pi_rect: Rect::ZERO,
             pi_cursor: Point::new(0, 0),
+            pi_dirty: Rect::ZERO,
             hover_timer_on: false,
             last_mask: Rect::ZERO,
             last_text_rect: Rect::ZERO,
@@ -119,6 +126,8 @@ impl Overlay {
             logged_first_frame: false,
             auto_step: 0,
             auto_dir: String::new(),
+            auto_visited: Vec::new(),
+            trace: Vec::new(),
         };
         let hwnd = Window::create(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -163,6 +172,15 @@ impl Overlay {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    fn trace(&mut self, s: String) {
+        if window::log_on() {
+            self.trace.push(s);
+            if self.trace.len() > 40 {
+                self.trace.remove(0);
+            }
         }
     }
 
@@ -431,8 +449,22 @@ impl Overlay {
         }
         if let Some(b) = self.bar.as_mut() {
             b.pos_state = pos_state;
-            b.x = left - self.ox;
-            b.y = top - self.oy;
+            // 兜底：任何情况下都钳制在窗口内，避免算出界后"工具条不见了"
+            let max_x = (self.w - b.w).max(0);
+            let max_y = (self.h - b.h).max(0);
+            let nx = (left - self.ox).clamp(0, max_x);
+            let ny = (top - self.oy).clamp(0, max_y);
+            if nx != left - self.ox || ny != top - self.oy {
+                window::log(&format!(
+                    "工具条位置钳制: 原({},{}) → ({},{})",
+                    left - self.ox,
+                    top - self.oy,
+                    nx,
+                    ny
+                ));
+            }
+            b.x = nx;
+            b.y = ny;
         }
     }
 
@@ -705,19 +737,28 @@ impl Overlay {
                     self.canvas.paint(&g);
                     g.set_clip(&dirty);
                 }
-                // 选区边框
+            }
+            if !self.mask.is_empty() {
+                // 边框与尺寸文字始终重画（由 dirty 裁剪）：
+                // 否则放大镜等其它元素划过时会把它擦掉且不再恢复
                 let pen = Pen::new(0xFF16_76FF, 1.5 * self.scale_s);
                 g.draw_rect_i(
                     &pen,
                     &Rect::new(self.mask.x, self.mask.y, self.mask.w, self.mask.h),
                 );
-                // 尺寸文字
                 self.paint_size_text(&g);
             }
 
             // 放大镜
             if self.pixel_info && self.state == ST_START {
                 self.paint_pixel_info(&g);
+            }
+            if window::log_on() && self.pixel_info && self.state == ST_START {
+                let pr = self.pi_rect;
+                self.trace(format!(
+                    "PAINT dirty=({},{},{},{}) pi_rect=({},{})",
+                    dirty.x, dirty.y, dirty.w, dirty.h, pr.x, pr.y
+                ));
             }
 
             // 工具条
@@ -744,6 +785,11 @@ impl Overlay {
                     ),
                 );
             }
+        }
+
+        // 放大镜的累积脏区若已被本次绘制覆盖，可以清掉
+        if !self.pi_dirty.is_empty() && dirty.contains_rect(&self.pi_dirty) {
+            self.pi_dirty = Rect::ZERO;
         }
 
         // 3) 一次性上屏（单次 Blt，不会看到中间状态）
@@ -1007,6 +1053,11 @@ impl Overlay {
             return;
         }
 
+        // 自愈：ST_TOOL 下工具条本应始终可见（例如抬起消息丢失导致一直隐藏）
+        if self.state == ST_TOOL && !self.bar_visible && !self.dragging {
+            self.show_bar();
+            self.invalidate_all();
+        }
         if self.state <= ST_TOOL {
             if self.state == ST_START {
                 // 放大镜跟随：位置记录在 pi_cursor，绘制时只用这份快照，
@@ -1015,7 +1066,15 @@ impl Overlay {
                 let p = window::screen_cursor_pos();
                 self.pi_cursor = Point::new(p.x - self.ox, p.y - self.oy);
                 self.pi_rect = self.pixel_info_rect(self.pi_cursor.x, self.pi_cursor.y);
-                self.invalidate(old.union(&self.pi_rect));
+                // 累积脏区：即使某次移动的重绘被吞掉，下一次也会把整段轨迹一起重画
+                self.pi_dirty = self.pi_dirty.union(&old).union(&self.pi_rect);
+                if window::log_on() {
+                    self.trace(format!(
+                        "MOVE pi: old=({},{}) new=({},{})",
+                        old.x, old.y, self.pi_rect.x, self.pi_rect.y
+                    ));
+                }
+                self.invalidate(self.pi_dirty);
                 self.pixel_info = true;
             }
             self.mask_move(x, y);
@@ -1040,6 +1099,92 @@ impl Overlay {
             self.invalidate(old.union(&self.hover_bounds()));
             self.set_hover_timer();
         }
+    }
+
+    /// 校验这些矩形区域内是否与"压暗后的背景"一致（返回不一致的采样点数）
+    fn check_clean(&self, rects: &[Rect]) -> usize {
+        let Some(back) = self.back.as_ref() else {
+            return usize::MAX;
+        };
+        let bg = self.canvas.bg.pixels();
+        let px = back.pixels();
+        let mut bad = 0usize;
+        for r in rects {
+            // 在矩形内均匀取 25 个点
+            for i in 0..5 {
+                for j in 0..5 {
+                    let x = r.x + r.w * (2 * i + 1) / 10;
+                    let y = r.y + r.h * (2 * j + 1) / 10;
+                    if x < 0 || y < 0 || x >= self.w || y >= self.h {
+                        continue;
+                    }
+                    let idx = (y * self.w + x) as usize;
+                    let c = bg[idx];
+                    // 当前放大镜、工具条、气泡本身是合法内容，跳过
+                    if self.pi_rect.contains(Point::new(x, y)) {
+                        continue;
+                    }
+                    if self.bar_visible {
+                        if let Some(b) = self.bar.as_ref() {
+                            if b.rect().adjusted(-2, -2, 2, 2).contains(Point::new(x, y)) {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(sb) = self.sub.as_ref() {
+                        if sb.rect().adjusted(-2, -2, 2, 2).contains(Point::new(x, y)) {
+                            continue;
+                        }
+                    }
+                    let m = self.mask;
+                    if !m.is_empty() {
+                        let near_edge = (x - m.x).abs() <= 3
+                            || (x - (m.x + m.w)).abs() <= 3
+                            || (y - m.y).abs() <= 3
+                            || (y - (m.y + m.h)).abs() <= 3;
+                        if near_edge {
+                            continue;
+                        }
+                        let tr = self.size_text_rect_of(&m).adjusted(-3, -3, 3, 3);
+                        if tr.contains(Point::new(x, y)) {
+                            continue;
+                        }
+                    }
+                    let inside = !m.is_empty()
+                        && x >= m.x
+                        && x < m.x + m.w
+                        && y >= m.y
+                        && y < m.y + m.h;
+                    let exp = if inside {
+                        c
+                    } else {
+                        0xFF00_0000
+                            | ((((c >> 16) & 0xFF) * 135 / 255) << 16)
+                            | ((((c >> 8) & 0xFF) * 135 / 255) << 8)
+                            | ((c & 0xFF) * 135 / 255)
+                    };
+                    let got = px[idx];
+                    let d = (0..3)
+                        .map(|k| {
+                            let sh = k * 8;
+                            let a = ((exp >> sh) & 0xFF) as i32;
+                            let b = ((got >> sh) & 0xFF) as i32;
+                            (a - b).abs()
+                        })
+                        .sum::<i32>();
+                    if d > 24 {
+                        if bad < 8 {
+                            window::log(&format!(
+                                "  残留 ({},{}) 期望 {:08X} 实际 {:08X} 在选区内={}",
+                                x, y, exp, got, inside
+                            ));
+                        }
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        bad
     }
 
     /// 当前悬停元素的包围盒
@@ -1105,8 +1250,9 @@ impl Overlay {
         self.dragging = true;
         if self.state < ST_MASK {
             self.pixel_info = false;
-            let old = self.pi_rect;
+            let old = self.pi_rect.union(&self.pi_dirty);
             self.pi_rect = Rect::ZERO;
+            self.pi_dirty = Rect::ZERO;
             self.invalidate(old);
             self.mask_press(x, y);
         } else if self.state <= ST_TOOL {
@@ -1326,6 +1472,13 @@ impl Handler for Overlay {
                 WM_LBUTTONDOWN => {
                     let x = (lp.0 & 0xFFFF) as i16 as i32;
                     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if window::log_on() {
+                        window::log(&format!(
+                            "DOWN ({},{}) state={} mouse_state={} mask=({},{},{},{}) bar_vis={}",
+                            x, y, self.state, self.mouse_state,
+                            self.mask.x, self.mask.y, self.mask.w, self.mask.h, self.bar_visible
+                        ));
+                    }
                     let _ = SetCapture(hwnd);
                     self.on_mouse_down(x, y);
                     LRESULT(0)
@@ -1333,8 +1486,21 @@ impl Handler for Overlay {
                 WM_LBUTTONUP => {
                     let x = (lp.0 & 0xFFFF) as i16 as i32;
                     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if window::log_on() {
+                        window::log(&format!(
+                            "UP ({},{}) state={} dragging={} bar_vis={}",
+                            x, y, self.state, self.dragging, self.bar_visible
+                        ));
+                    }
                     let _ = ReleaseCapture();
                     self.on_mouse_up(x, y);
+                    if window::log_on() {
+                        window::log(&format!(
+                            "  UP 之后 bar_vis={} mask=({},{})",
+                            self.bar_visible, self.mask.x, self.mask.y
+                        ));
+                        window::flush_log();
+                    }
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
@@ -1368,7 +1534,11 @@ impl Handler for Overlay {
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_TOPMOST {
-                        ui::raise_owner();
+                        // 只在真的被别的置顶窗口盖住时才重新插队，
+                        // 无条件周期性 SetWindowPos 会让 DWM 反复重组，看起来像闪动
+                        if ui::overlay_is_covered() {
+                            ui::raise_owner();
+                        }
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_HOVER {
@@ -1447,10 +1617,15 @@ impl Overlay {
             }
         };
 
-        // ---- 0) 放大镜跟随：连续移动后只应留下一个放大镜（检查拖影）
-        for i in 0..8 {
-            let x = 240 + i * 150;
-            let y = 220 + i * 70;
+        // ---- 0) 放大镜跟随：连续移动后旧位置不应残留（检查拖影）
+        let mut visited: Vec<Rect> = Vec::new();
+        for i in 0..12 {
+            let (x, y) = match i % 4 {
+                0 => (300 + i * 120, 250 + i * 60),
+                1 => (1500 - i * 90, 300 + i * 40),
+                2 => (400 + i * 70, 800 - i * 40),
+                _ => (1200 - i * 60, 700 - i * 30),
+            };
             unsafe {
                 let _ = SetCursorPos(x, y);
             }
@@ -1458,8 +1633,12 @@ impl Overlay {
             unsafe {
                 let _ = UpdateWindow(self.hwnd);
             }
+            if i + 1 < 12 {
+                visited.push(self.pi_rect);
+            }
         }
         shot("00_magnifier", self);
+        window::log(&format!("放大镜残留像素: {}", self.check_clean(&visited)));
 
         // ---- 1) 起始状态：全屏变暗 + 放大镜
         self.on_mouse_move(self.w / 2, self.h / 2);
@@ -1677,9 +1856,6 @@ impl Overlay {
             if let Ok(dir) = std::env::var("SC_AUTOPILOT") {
                 self.auto_dir = dir;
                 self.auto_step = 0;
-                self.on_mouse_down(300, 240);
-                self.on_mouse_move(1100, 760);
-                self.on_mouse_up(1100, 760);
                 let _ = SetTimer(Some(self.hwnd), TIMER_AUTO, 70, None);
             }
             // 自动化测试用：定时自动退出，便于采集内存/日志
@@ -1715,71 +1891,95 @@ impl Overlay {
     }
 
     fn autopilot_step(&mut self) {
-        let buttons: Vec<(i32, i32)> = match self.bar.as_ref() {
-            Some(bar) => (0..bar.items.len() as i32)
-                .map(|i| (bar.item_center_x(i, Point::new(0, 0)), bar.y + bar.h / 2))
-                .collect(),
-            None => Vec::new(),
-        };
-        let n = buttons.len() as i32;
         let step = self.auto_step;
         self.auto_step += 1;
 
-        if step < n {
-            // 真实光标逐个悬停到按钮上（走真实的 WM_MOUSEMOVE + 气泡路径）
-            let (cx, cy) = buttons[step as usize];
+        // ---- 阶段 0：放大镜真实扫动（0..=SWEEP_STEPS），检查旧位置残留
+        const SWEEP_STEPS: i32 = 14;
+        if step <= SWEEP_STEPS {
+            if step == 0 {
+                self.auto_visited.clear();
+            }
+            let (x, y) = match step % 4 {
+                0 => (300 + step * 90, 250 + step * 50),
+                1 => (1500 - step * 80, 300 + step * 35),
+                2 => (400 + step * 60, 820 - step * 40),
+                _ => (1200 - step * 55, 700 - step * 30),
+            };
             unsafe {
-                let _ = SetCursorPos(cx + self.ox, cy + self.oy);
+                let _ = SetCursorPos(x, y);
             }
-            if step == n - 1 {
-                // 最后一个按钮，等一帧再截图
+            if step > 0 {
+                self.auto_visited.push(self.pi_rect);
             }
-            return;
-        }
-
-        if step == n {
-            self.autopilot_shot("A1_hover_end");
-            unsafe {
-                let _ = SetCursorPos(700 + self.ox, 500 + self.oy);
-            }
-            return;
-        }
-
-        if step == n + 1 {
-            // 真实按下
-            send_mouse(MOUSEEVENTF_LEFTDOWN);
-            return;
-        }
-
-        let drag_steps = 14;
-        if step < n + 2 + drag_steps {
-            let i = step - (n + 2);
-            unsafe {
-                let _ = SetCursorPos(700 + (i + 1) * 8 + self.ox, 500 + (i + 1) * 4 + self.oy);
-            }
-            if i == 6 {
-                self.autopilot_shot("A2_dragging");
+            if step == SWEEP_STEPS {
+                // 把光标挪到角落，再校验扫过的旧位置是否干净
+                unsafe {
+                    let _ = SetCursorPos(self.w - 30 + self.ox, 30 + self.oy);
+                }
+                self.autopilot_shot("A0_sweep");
+                window::log(&format!(
+                    "放大镜扫动残留采样点: {}",
+                    self.check_clean(&self.auto_visited)
+                ));
+                for line in self.trace.iter() {
+                    window::log(&format!("  TRACE {}", line));
+                }
+                window::flush_log();
             }
             return;
         }
 
-        if step == n + 2 + drag_steps {
-            send_mouse(MOUSEEVENTF_LEFTUP);
+        // ---- 阶段 1：建立选区
+        if step == SWEEP_STEPS + 1 {
+            self.on_mouse_down(300, 240);
+            self.on_mouse_move(1100, 760);
+            self.on_mouse_up(1100, 760);
             return;
         }
 
-        if step == n + 3 + drag_steps {
-            self.autopilot_shot("A3_released");
-            window::log(&format!(
-                "autopilot 结束: mask=({},{},{},{}) bar_visible={}",
-                self.mask.x, self.mask.y, self.mask.w, self.mask.h, self.bar_visible
-            ));
-            window::flush_log();
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_AUTO);
+        // ---- 阶段 2：4 轮真实拖动选区，每轮记录工具栏可见性
+        let base = SWEEP_STEPS + 2;
+        const DIRS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+        let rounds = DIRS.len() as i32;
+        let per = 5; // 每轮：按下 + 3 次移动 + 松开
+        let idx = step - base;
+        if idx < rounds * per {
+            let r = idx / per;
+            let k = idx % per;
+            let (dx, dy) = DIRS[r as usize];
+            let cx = 700 + r * 20;
+            let cy = 500 + r * 10;
+            match k {
+                0 => {
+                    unsafe {
+                        let _ = SetCursorPos(cx + self.ox, cy + self.oy);
+                    }
+                }
+                1 => send_mouse(MOUSEEVENTF_LEFTDOWN),
+                2..=3 => {
+                    let f = (k - 1) * 6;
+                    unsafe {
+                        let _ = SetCursorPos(cx + dx * f + self.ox, cy + dy * f + self.oy);
+                    }
+                }
+                _ => {
+                    send_mouse(MOUSEEVENTF_LEFTUP);
+                    window::log(&format!(
+                        "第{}轮拖动后: mask=({},{}) bar_visible={}",
+                        r, self.mask.x, self.mask.y, self.bar_visible
+                    ));
+                    self.autopilot_shot(&format!("A{}_round", r + 1));
+                    window::flush_log();
+                }
             }
-            crate::win32::app::quit(0);
+            return;
         }
+
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_AUTO);
+        }
+        crate::win32::app::quit(0);
     }
 }
 

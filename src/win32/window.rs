@@ -47,9 +47,15 @@ pub fn elapsed_ms() -> u128 {
 static mut LOG_BUF: Vec<String> = Vec::new();
 
 /// 缓冲日志（避免每行都做一次文件 I/O，干扰性能测量）
+/// 是否开启日志（缓存一次，避免热路径上反复查环境变量）
+pub fn log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SC_LOG").is_ok())
+}
+
 pub fn log(msg: &str) {
     unsafe {
-        if std::env::var("SC_LOG").is_ok() {
+        if log_on() {
             (*std::ptr::addr_of_mut!(LOG_BUF)).push(msg.to_string());
         }
     }

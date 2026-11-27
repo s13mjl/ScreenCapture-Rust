@@ -851,6 +851,29 @@ pub fn set_topmost_owner(h: HWND) {
 /// 把宿主窗口压回置顶组最前；若气泡正在显示，再把气泡压到宿主之上。
 ///
 /// 顺序很重要：先抬宿主（压过其它程序的置顶窗口），再抬气泡（否则会被宿主盖住）。
+/// 是否有别的可见置顶窗口压在我们上面（气泡除外）
+pub fn overlay_is_covered() -> bool {
+    unsafe {
+        if TOPMOST_OWNER.0 == std::ptr::null_mut() {
+            return false;
+        }
+        let mut h = GetWindow(TOPMOST_OWNER, GW_HWNDPREV);
+        while let Ok(w) = h {
+            if w.0.is_null() {
+                break;
+            }
+            if w != TOOLTIP_HWND && IsWindowVisible(w).as_bool() {
+                let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                if ex & (WS_EX_TOPMOST.0 as isize) != 0 {
+                    return true;
+                }
+            }
+            h = GetWindow(w, GW_HWNDPREV);
+        }
+        false
+    }
+}
+
 pub fn raise_owner() {
     unsafe {
         if TOPMOST_OWNER.0 != std::ptr::null_mut() {
