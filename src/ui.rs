@@ -237,7 +237,9 @@ impl MainBar {
             hover: -1,
             pos_state: -1,
             checked_center_x: 0,
-            plain: true,
+            // 与普通截图工具条一致：画蓝色细边框（原版 WinLong 是无边框，
+            // 但与其它工具条外观统一更清晰，用户要求加边框）
+            plain: false,
         }
     }
 

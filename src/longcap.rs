@@ -246,19 +246,33 @@ impl LongCap {
                 g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
             }
 
-            // 结果缩略图
+            // 结果缩略图：按"宽度 + 高度"双重限制等比缩放，并钳制在屏幕内。
+            // 原实现只按宽度缩放，长图高度几万像素 → 缩略图高度巨大，
+            // 整块画到屏幕上方之外（"预览画面看不到"）。
             if self.bar.is_some() {
                 if let Some(res) = self.img_result.as_ref() {
                     let bar = self.bar.as_ref().unwrap();
-                    let small_w = bar.w as f32;
-                    let scale_val = res.w as f32 / small_w;
-                    let small_h = (res.h as f32 / scale_val) as i32;
-                    let dst = Rect::new(bar.x, bar.y - small_h - 1, small_w as i32, small_h);
-                    g.draw_image(
-                        res,
-                        &dst,
-                        &Rect::new(0, 0, res.w, res.h),
-                    );
+                    let max_w = bar.w.max(1) as f32;
+                    // 缩略图最高占屏幕高度的 45%，且不能把工具条顶出屏幕
+                    let max_h = ((self.h as f32) * 0.45).max(80.0);
+                    let k = (max_w / res.w.max(1) as f32).min(max_h / res.h.max(1) as f32);
+                    let tw = (res.w as f32 * k).round().max(1.0) as i32;
+                    let th = (res.h as f32 * k).round().max(1.0) as i32;
+
+                    // 优先放在工具条正上方；上方空间不够就放下方；再钳制到屏幕内
+                    let gap = (3.0 * s) as i32;
+                    let mut tx = bar.x + (bar.w - tw) / 2;
+                    let mut ty = bar.y - th - gap;
+                    if ty < 0 {
+                        ty = bar.y + bar.h + gap;
+                    }
+                    tx = tx.clamp(0, (self.w - tw).max(0));
+                    ty = ty.clamp(0, (self.h - th).max(0));
+                    let dst = Rect::new(tx, ty, tw, th);
+                    g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
+                    // 缩略图细边框，便于和背景区分
+                    let pen = Pen::new(0xFF16_76FF, 1.0 * s);
+                    g.draw_rect_i(&pen, &dst);
                 }
             }
 
@@ -495,17 +509,37 @@ impl LongCap {
         }
         let mut bar = MainBar::new_long();
         let s = scale();
-        let br = self.mask.bottom_right();
+        let m = self.mask;
         let bw = bar.w;
         let bh = bar.h;
-        let sx = br.x + self.ox + (4.0 * s) as i32;
-        let sy = br.y + self.oy - bh;
-        if window::screen_at(sx + bw, sy).is_some() {
-            bar.x = br.x + (4.0 * s) as i32;
-        } else {
-            bar.x = self.mask.left() - bw - (4.0 * s) as i32;
+        let gap = (4.0 * s) as i32;
+
+        // 坐标是窗口局部坐标（窗口铺满虚拟屏，原点 ox/oy）
+        // 优先放选区右下外侧，其次左下外侧；都放不下就贴屏幕内边缘。
+        // 原实现直接用 br.x+4 / mask.left()-bw-4，选区贴边时会算出负坐标或超出屏幕，
+        // 导致"工具条看不到"。
+        let sw = self.w;
+        let sh = self.h;
+        let min_x = 0;
+        let min_y = 0;
+        let max_x = (sw - bw).max(0);
+        let max_y = (sh - bh).max(0);
+
+        let mut bx = m.right() + gap;
+        let mut by = m.bottom() - bh;
+        if bx + bw > sw || by < min_y || by > max_y {
+            // 试左下
+            bx = m.x - bw - gap;
+            by = m.bottom() - bh;
         }
-        bar.y = br.y - bh + (0.0 * s) as i32;
+        if bx < min_x || bx > max_x || by < min_y || by > max_y {
+            // 选区几乎铺满：贴到虚拟屏右下角内侧
+            bx = max_x - gap;
+            by = max_y - gap;
+        }
+        bar.x = bx.clamp(min_x, max_x);
+        bar.y = by.clamp(min_y, max_y);
+        let _ = s;
         self.bar = Some(bar);
     }
 
