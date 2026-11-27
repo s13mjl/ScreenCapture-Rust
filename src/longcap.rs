@@ -259,20 +259,29 @@ impl LongCap {
                     let tw = (res.w as f32 * k).round().max(1.0) as i32;
                     let th = (res.h as f32 * k).round().max(1.0) as i32;
 
-                    // 优先放在工具条正上方；上方空间不够就放下方；再钳制到屏幕内
+                    // 候选位置：上方 / 下方 / 选区左侧 / 选区右侧。
+                    // 必须完全避开选区：否则抓屏(capture_screen)会把预览画面
+                    // 一起抓进结果图（用户看到结果里出现缩略图）。
                     let gap = (3.0 * s) as i32;
-                    let mut tx = bar.x + (bar.w - tw) / 2;
-                    let mut ty = bar.y - th - gap;
-                    if ty < 0 {
-                        ty = bar.y + bar.h + gap;
+                    let cx = bar.x + bar.w / 2;
+                    let candidates = [
+                        Rect::new(cx - tw / 2, bar.y - th - gap, tw, th),
+                        Rect::new(cx - tw / 2, bar.y + bar.h + gap, tw, th),
+                        Rect::new(m.x - tw - gap, bar.y.min(self.h - th), tw, th),
+                        Rect::new(m.right() + gap, bar.y.min(self.h - th), tw, th),
+                    ];
+                    let dst = candidates.into_iter().find(|r| {
+                        r.x >= 0
+                            && r.y >= 0
+                            && r.x + r.w <= self.w
+                            && r.y + r.h <= self.h
+                            && !r.intersects(&m)
+                    });
+                    if let Some(dst) = dst {
+                        g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
+                        let pen = Pen::new(0xFF16_76FF, 1.0 * s);
+                        g.draw_rect_i(&pen, &dst);
                     }
-                    tx = tx.clamp(0, (self.w - tw).max(0));
-                    ty = ty.clamp(0, (self.h - th).max(0));
-                    let dst = Rect::new(tx, ty, tw, th);
-                    g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
-                    // 缩略图细边框，便于和背景区分
-                    let pen = Pen::new(0xFF16_76FF, 1.0 * s);
-                    g.draw_rect_i(&pen, &dst);
                 }
             }
 
@@ -599,11 +608,14 @@ impl LongCap {
         else {
             return;
         };
-        if self.first_check {
-            self.first_check = false;
-            let mut first_y = -1;
-            let mut min_x = i32::MAX;
-            let mut max_x = -1;
+
+        // 每帧都重新分析差异区域：滚动内容会变（比如滚到不同布局），
+        // 固定用第一次的差异带会导致后续匹配越来越不准。
+        let mut first_y = -1i32;
+        let mut min_x = i32::MAX;
+        let mut max_x = -1i32;
+        let mut diff_count = 0usize;
+        {
             let p1 = img1.pixels();
             let p2 = img2.pixels();
             let w = img1.w;
@@ -611,49 +623,73 @@ impl LongCap {
                 let row = (y * w) as usize;
                 for x in 0..w {
                     if p1[row + x as usize] != p2[row + x as usize] {
-                        if first_y == -1 {
-                            first_y = y;
+                        diff_count += 1;
+                        if first_y < 0 {
+                            first_y = y as i32;
                         }
-                        if x < min_x {
-                            min_x = x;
+                        if (x as i32) < min_x {
+                            min_x = x as i32;
                         }
-                        if x > max_x {
-                            max_x = x;
+                        if (x as i32) > max_x {
+                            max_x = x as i32;
                         }
                     }
                 }
             }
-            if first_y == -1 || max_x < 0 {
-                return;
-            }
-            self.start_y = first_y;
-            self.start_x = min_x;
-            self.end_x = max_x;
         }
-        let sy = self.start_y.max(0) as u32;
-        let sx = self.start_x.max(0) as u32;
-        let sw = ((self.end_x - self.start_x + 1).max(1)) as u32;
-        let strip_h = 160.min(img2.h - self.start_y).max(1) as u32;
 
-        // img11: img1 从 start_y 到底；img22: img2 的 start_y 起 160 行
+        // 差异量太少 = 画面没真正滚动（只是光标闪烁/动态小元素）。
+        // 这种情况必须跳过，否则窄差异带会误匹配出很大的 y，
+        // 把固定画面一遍遍追加，变成"拉下来的一大串"。
+        let total_px = (img1.w as usize * img1.h as usize).max(1);
+        if first_y < 0 || max_x < 0 || diff_count < total_px / 500 {
+            self.img1 = Some(img2);
+            return;
+        }
+        self.start_y = first_y;
+        self.start_x = min_x;
+        self.end_x = max_x;
+
+        let sy = first_y.max(0) as u32;
+        // 匹配带向两边扩展：至少占选区宽度 30%，避免只拿一小条做匹配而误判。
+        let diff_w = max_x - min_x + 1;
+        let want_sw = diff_w.max(img1.w * 30 / 100).max(16).min(img1.w);
+        let mut sx = min_x - (want_sw - diff_w) / 2;
+        if sx < 0 {
+            sx = 0;
+        }
+        if sx + want_sw > img1.w {
+            sx = img1.w - want_sw;
+        }
+        let sw = want_sw.max(1) as u32;
+
+        let strip_h = 160.min(img2.h - first_y).max(1) as u32;
         let (g1, g2) = match (
-            grayscale_region(img1, sx, sy, sw, (img1.h - self.start_y) as u32),
-            grayscale_region(&img2, sx, sy, sw, strip_h),
+            grayscale_region(img1, sx as u32, sy, sw, (img1.h - first_y) as u32),
+            grayscale_region(&img2, sx as u32, sy, sw, strip_h),
         ) {
             (Some(a), Some(b)) => (a, b),
             _ => return,
         };
-        let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
-        if y == 0 {
-            // 手动滚动：没有新内容就什么都不做（不提示、不停止，由用户自己决定何时保存）
+        let (y, err, second) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
+        let max_err = sw as u64 * strip_h as u64 * 12;
+        let g1_rows = g1.len() as i32 / sw as i32;
+        // 判别度：最佳必须明显优于次佳。
+        // 画面里若有大块固定内容（侧边栏/工具栏/标题栏），匹配带混入固定列后
+        // SSD 会非常平坦——每个候选 y 的误差都差不多，find_most_similar 会返回
+        // 一个随机的 y，一次就追加一大串（用户说的"固定画面被拉长"）。
+        // 此时 second 与 best 接近，据此跳过该帧。
+        let discriminative = second.saturating_mul(100) > err.saturating_mul(125); // second > 1.25*best
+        if y < 4 || err > max_err || y >= g1_rows || !discriminative {
+            self.img1 = Some(img2);
             return;
         }
+
         let result = self.img_result.as_ref().unwrap();
         let paint_start = result.h - (img1.h - y - self.start_y);
         let new_h = paint_start + (img2.h - self.start_y);
         let new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-        // 新抓取的底部
         let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
         img2.blit_to(new_img.hdc, 0, paint_start, &src);
         self.img1 = Some(img2);
@@ -727,11 +763,11 @@ fn grayscale_region(
 }
 
 /// 在 g1 中找出与 g2 最相似的起始行（SSD 最小），多线程
-fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i32 {
+fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i32, u64, u64) {
     let h1 = (g1.len() as i32) / w;
     let search = h1 - block_h + 1;
     if search <= 0 {
-        return 0;
+        return (0, u64::MAX, u64::MAX);
     }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -741,7 +777,7 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i3
     let w_usize = w as usize;
     let bh = block_h as usize;
 
-    let mut results: Vec<(i32, u64)> = Vec::new();
+    let mut results: Vec<(i32, u64, u64)> = Vec::new();
     std::thread::scope(|sc| {
         let mut handles = Vec::new();
         for t in 0..threads {
@@ -755,9 +791,11 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i3
             handles.push(sc.spawn(move || {
                 let mut best_y = start;
                 let mut best = u64::MAX;
+                let mut second = u64::MAX;
                 for y in start..end {
-                    let mut err: u64 = 0;
                     let base = y as usize * w_usize;
+                    let mut err: u64 = 0;
+                    let mut aborted = false;
                     for row in 0..bh {
                         let r1 = base + row * w_usize;
                         let r2 = row * w_usize;
@@ -767,16 +805,25 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i3
                             let d = a[i] as i32 - b[i] as i32;
                             err += (d * d) as u64;
                         }
-                        if err > best {
+                        // 提前退出只用于跳过不可能成为最佳/次佳的候选，
+                        // 该截断值不参与 second 比较（否则判别度会被虚高）。
+                        if err >= second {
+                            aborted = true;
                             break;
                         }
                     }
+                    if aborted {
+                        continue;
+                    }
                     if err < best {
+                        second = best;
                         best = err;
                         best_y = y;
+                    } else if err < second {
+                        second = err;
                     }
                 }
-                (best_y, best)
+                (best_y, best, second)
             }));
         }
         for h in handles {
@@ -787,9 +834,8 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i3
     });
     results
         .into_iter()
-        .min_by_key(|(_, e)| *e)
-        .map(|(y, _)| y)
-        .unwrap_or(0)
+        .min_by_key(|(_, e, _)| *e)
+        .unwrap_or((0, u64::MAX, u64::MAX))
 }
 
 impl Handler for LongCap {
@@ -1036,7 +1082,7 @@ mod tests {
             for r in 0..block {
                 g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
             }
-            let got = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+            let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
             assert_eq!(got, off as i32, "offset {off} 未正确匹配");
         }
     }
@@ -1046,6 +1092,19 @@ mod tests {
         let (w, h, block) = (32usize, 300usize, 160usize);
         let g1 = pattern(w, h);
         let g2 = g1[0..w * block].to_vec();
-        assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32), 0);
+        assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32).0, 0);
+    }
+
+    /// 固定画面（纯色带）时 SSD 完全平坦：最佳与次佳相等，
+    /// 判别度检查必须能识别这种"匹配不可信"的情况。
+    #[test]
+    fn flat_scene_is_not_discriminative() {
+        let (w, h, block) = (32usize, 300usize, 160usize);
+        let g1 = vec![100u8; w * h]; // 整幅纯色 = 固定不变的画面
+        let g2 = vec![100u8; w * block];
+        let (_, best, second) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+        assert_eq!(best, second, "纯色画面应所有候选误差相同");
+        let discriminative = second.saturating_mul(100) > best.saturating_mul(125);
+        assert!(!discriminative, "纯色画面不应被认为是可信匹配");
     }
 }
