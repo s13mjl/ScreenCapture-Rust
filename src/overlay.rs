@@ -1007,9 +1007,35 @@ impl Overlay {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         // 兜底：如果还认为在拖动、但左键其实已经松开（抬起消息丢失），
-        // 先补一次松开处理，否则工具条会一直处于隐藏状态。
-        if self.dragging && !is_left_down() {
+        // 先补一次松开处理：既恢复工具条，也重置滑块的拖动标志。
+        let slider_held = self
+            .sub
+            .as_ref()
+            .and_then(|sb| sb.slider)
+            .map(|sl| sl.dragging)
+            .unwrap_or(false);
+        if (self.dragging || slider_held) && !is_left_down() {
             self.on_mouse_up(x, y);
+        }
+
+        // 滑块拖动优先：原版 QSlider 按住左键后即使移出控件也继续更新，
+        // 因此这里只看滑块自己的 dragging 标志，不看当前命中的控件。
+        let slider_dragging = self
+            .sub
+            .as_ref()
+            .and_then(|sb| sb.slider)
+            .map(|sl| sl.dragging)
+            .unwrap_or(false);
+        if slider_dragging {
+            if let Some(sb) = self.sub.as_mut() {
+                sb.set_slider_by_x(x, Point::new(0, 0));
+            }
+            self.show_slider_tip(x);
+            if let Some(sb) = self.sub.as_ref() {
+                let r = sb.rect().adjusted(-2, -2, 2, 2);
+                self.invalidate(r);
+            }
+            return;
         }
 
         // 工具条悬停
@@ -1064,17 +1090,6 @@ impl Overlay {
                 }
             } else if hk == HoverKind::Slider {
                 self.show_slider_tip(x);
-            }
-            // 拖动滑块
-            if hk == HoverKind::Slider && self.dragging {
-                if let Some(sb) = self.sub.as_mut() {
-                    sb.set_slider_by_x(x, Point::new(0, 0));
-                }
-                if let Some(sb) = self.sub.as_ref() {
-                    let rect = sb.rect();
-                    self.invalidate(rect);
-                }
-                return;
             }
             if hk != HoverKind::None {
                 self.cursor = Cursor::Hand;

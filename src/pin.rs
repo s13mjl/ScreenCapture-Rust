@@ -567,6 +567,11 @@ impl Handler for Pin {
                     let _ = ReleaseCapture();
                     self.dragging = false;
                     self.moving = false;
+                    if let Some(sb) = self.sub.as_mut() {
+                        if let Some(sl) = sb.slider.as_mut() {
+                            sl.dragging = false;
+                        }
+                    }
                     if self.state > ST_TOOL {
                         self.canvas.on_mouse_release();
                         self.invalidate();
@@ -665,6 +670,21 @@ impl Handler for Pin {
 impl Pin {
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         let s = scale();
+
+        // 滑块拖动优先：按住后即使移出滑块也继续更新（原版 QSlider 行为）
+        let slider_dragging = self
+            .sub
+            .as_ref()
+            .and_then(|sb| sb.slider)
+            .map(|sl| sl.dragging)
+            .unwrap_or(false);
+        if slider_dragging {
+            if let Some(sub) = self.sub.as_mut() {
+                sub.set_slider_by_x(x, Point::new(0, 0));
+            }
+            self.invalidate();
+            return;
+        }
         if !self.btns_visible {
             self.btns_visible = true;
             unsafe {
@@ -729,10 +749,6 @@ impl Pin {
                 hk = sub.hit(x, y, Point::new(0, 0));
                 if sub.hover_kind != hk {
                     sub.hover_kind = hk;
-                    changed = true;
-                }
-                if hk == HoverKind::Slider && sub.slider.map(|sl| sl.dragging).unwrap_or(false) {
-                    sub.set_slider_by_x(x, Point::new(0, 0));
                     changed = true;
                 }
             }
