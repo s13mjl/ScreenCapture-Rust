@@ -171,6 +171,13 @@ pub fn create() -> Option<HWND> {
     if hwnd.is_invalid() {
         return None;
     }
+    // 关键：把本窗口从所有屏幕抓取中排除（Win10 2004+）。
+    // 实测（独立 Win32 实验）：设置后 BitBlt(SRCCOPY) 无论是否带 CAPTUREBLT
+    // 都抓不到本窗口，窗口对用户仍然完全可见。这样遮罩/工具条/结果缩略图
+    // 天然不会进入任何一帧截图，抓屏前无需抹除，也不会闪烁。
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
     window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{}", hwnd.0, w, h));
     unsafe {
         let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
@@ -623,22 +630,13 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        // 抓屏前临时抹掉预览：本窗口是 WS_EX_LAYERED 但没有 WS_EX_TRANSPARENT，
-        // BitBlt(SRCCOPY) 能抓到它的内容，预览会进结果图。
-        // 抹掉后推送，抓完立刻重绘恢复（同步，不依赖异步 WM_PAINT），
-        // 这样结果图没有预览，界面上预览也不会消失。
-        let had_preview = !self.preview_rect.is_empty();
-        if had_preview {
-            let pr = self.preview_rect;
-            self.surface_fill(pr.x, pr.y, pr.w, pr.h, 0);
-            self.push_surface();
-        }
+        // 预览/遮罩/工具条不需要任何"抓屏前抹除"：本窗口在 create() 时已设置
+        // WDA_EXCLUDEFROMCAPTURE（实测：BitBlt 无论带不带 CAPTUREBLT 都抓不到
+        // 设置了该标志的窗口）。所以抓屏结果里天然没有本窗口的任何内容，
+        // 之前"抹除+全屏重绘恢复"方案既让预览闪烁，又因 DWM 合成时序竞态
+        // 根本抹不干净（截出的图仍带预览方框），还引入过黑块回归，已全部删除。
         let img2_opt =
             crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h);
-        if had_preview {
-            // 同步恢复：重新绘制整帧并推送，预览立刻回来
-            self.paint();
-        }
         let Some(img2) = img2_opt else {
             return;
         };
@@ -718,7 +716,12 @@ impl LongCap {
         if avail1 <= 0 || avail2 <= 0 {
             return;
         }
-        let strip_h = 320.min(avail2).max(1) as u32;
+        // 匹配条带高度决定最大可检出滚动量: search = avail1 - strip_h + 1。
+        // strip_h=320 时, 屏幕高600且 start_y=100 的场景最多只能检出 181px,
+        // 手动滚轮一次常滚 300px+ 会超出范围 -> 匹配器返回错误的小 y
+        // -> paint_start 偏上 -> 固定区被反复粘贴成一长串。
+        // 取 96: 可检出上限约 405px, 覆盖绝大多数滚轮滚动且纹理仍足够。
+        let strip_h = 96.min(avail2).max(1) as u32;
         let (g1, g2) = match (
             grayscale_region(img1, sx, sy, sw, avail1 as u32),
             grayscale_region(&img2, sx, sy, sw, strip_h),
@@ -1148,6 +1151,24 @@ mod tests {
             }
             let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
             assert_eq!(got, off as i32, "offset {off} 未正确匹配");
+        }
+    }
+
+    /// 回归测试：大滚动量必须能被正确检出。
+    /// strip_h 决定搜索范围 search = avail1 - strip_h + 1；把它调大到 320 时
+    /// 滚动 250/300/400px 全部误判成小 y, 固定画面被反复粘贴成一长串。
+    /// strip_h=96 时这些都应精确匹配。
+    #[test]
+    fn large_scroll_offsets_are_detected() {
+        let (w, h, block) = (64usize, 500usize, 96usize);
+        let g1 = pattern(w, h);
+        for off in [100usize, 250, 300, 400] {
+            let mut g2 = vec![0u8; w * block];
+            for r in 0..block {
+                g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
+            }
+            let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+            assert_eq!(got, off as i32, "大滚动量 {off} 未正确检出");
         }
     }
 
