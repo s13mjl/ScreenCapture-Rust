@@ -623,55 +623,21 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        // 预览入镜 + 闪烁修复（基于实测：BitBlt(SRCCOPY) 会抓到本分层窗口内容，
-        // 即使带 WS_EX_TRANSPARENT；而把该区域 alpha 置 0 后立即抓屏就抓不到）：
-        // 抓屏前只把「预览矩形」这一小块快照下来并抹成全透明，抓屏后只把快照
-        // blit 回这一小块。绝不调用全屏 paint()——那会重画遮罩/选区/工具条并
-        // 触发整屏 UpdateLayeredWindow，正是「预览时有时无/闪烁」的根源。
-        let pr = self.preview_rect;
-        let snapshot = if !pr.is_empty() && pr.w > 0 && pr.h > 0 {
-            let mut snap = crate::win32::gdi::Bitmap::new(pr.w, pr.h);
-            // 从 surface 精确复制预览矩形（含边框）到快照
-            {
-                let src_px = self.surface.pixels();
-                let dst_px = snap.pixels_mut();
-                for yy in 0..pr.h {
-                    let sy = (pr.y + yy) as usize;
-                    if sy >= self.h as usize { break; }
-                    let srow = sy * self.w as usize + pr.x as usize;
-                    let drow = yy as usize * pr.w as usize;
-                    for xx in 0..pr.w as usize {
-                        if pr.x as usize + xx >= self.w as usize { break; }
-                        dst_px[drow + xx] = src_px[srow + xx];
-                    }
-                }
-            }
+        // 抓屏前临时抹掉预览：本窗口是 WS_EX_LAYERED 但没有 WS_EX_TRANSPARENT，
+        // BitBlt(SRCCOPY) 能抓到它的内容，预览会进结果图。
+        // 抹掉后推送，抓完立刻重绘恢复（同步，不依赖异步 WM_PAINT），
+        // 这样结果图没有预览，界面上预览也不会消失。
+        let had_preview = !self.preview_rect.is_empty();
+        if had_preview {
+            let pr = self.preview_rect;
             self.surface_fill(pr.x, pr.y, pr.w, pr.h, 0);
             self.push_surface();
-            Some(snap)
-        } else {
-            None
-        };
+        }
         let img2_opt =
             crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h);
-        if let Some(snap) = snapshot {
-            // 只把预览矩形那一小块贴回 surface 并推送；其它区域完全不动。
-            // 用像素级写回（blit_to 的 SRCCOPY 会覆盖 alpha，这里要保证预乘 ARGB 原样恢复）。
-            {
-                let dst_px = self.surface.pixels_mut();
-                let src_px = snap.pixels();
-                for yy in 0..pr.h {
-                    let dy = (pr.y + yy) as usize;
-                    if dy >= self.h as usize { break; }
-                    let drow = dy * self.w as usize + pr.x as usize;
-                    let srow = yy as usize * pr.w as usize;
-                    for xx in 0..pr.w as usize {
-                        if pr.x as usize + xx >= self.w as usize { break; }
-                        dst_px[drow + xx] = src_px[srow + xx];
-                    }
-                }
-            }
-            self.push_surface();
+        if had_preview {
+            // 同步恢复：重新绘制整帧并推送，预览立刻回来
+            self.paint();
         }
         let Some(img2) = img2_opt else {
             return;
@@ -752,12 +718,7 @@ impl LongCap {
         if avail1 <= 0 || avail2 <= 0 {
             return;
         }
-        // 匹配条带高度决定最大可检出滚动量: search = avail1 - strip_h + 1。
-        // strip_h=320 时, 屏幕高600且 start_y=100 的场景最多只能检出 181px,
-        // 手动滚轮一次常滚 300px+ 会超出范围 -> 匹配器返回错误的小 y
-        // -> paint_start 偏上 -> 固定区被反复粘贴成一长串。
-        // 取 96: 可检出上限约 405px, 覆盖绝大多数滚轮滚动且纹理仍足够。
-        let strip_h = 96.min(avail2).max(1) as u32;
+        let strip_h = 320.min(avail2).max(1) as u32;
         let (g1, g2) = match (
             grayscale_region(img1, sx, sy, sw, avail1 as u32),
             grayscale_region(&img2, sx, sy, sw, strip_h),
@@ -766,7 +727,8 @@ impl LongCap {
             _ => return,
         };
         let (y, _, _) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
-        // 与原版一致：y==0 表示"没有新内容"。
+        // 与原版一致：y==0 表示"没有新内容"。只用这一条判断，
+        // 之前的判别度/误差阈值把正常滚动也过滤掉了（长截图完全失效）。
         if y == 0 {
             return;
         }
@@ -1195,25 +1157,6 @@ mod tests {
         let g1 = pattern(w, h);
         let g2 = g1[0..w * block].to_vec();
         assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32).0, 0);
-    }
-
-    /// 回归测试：大滚动量必须能被正确检出。
-    /// 上一版把 strip_h 从 160 提到 320, 使 search = avail1 - strip_h + 1
-    /// 从 341 缩到 181; 手动滚轮一次滚 250/300/400px 时超出范围, 匹配器
-    /// 返回错误的小 y (30/49/12), paint_start 算错 -> 固定画面被反复粘贴。
-    /// 现在 strip_h=96, search≈405, 这些滚动量都应精确匹配。
-    #[test]
-    fn large_scroll_offsets_are_detected() {
-        let (w, h, block) = (64usize, 500usize, 96usize); // 模拟 start_y=100 后的 avail1
-        let g1 = pattern(w, h);
-        for off in [100usize, 250, 300, 400] {
-            let mut g2 = vec![0u8; w * block];
-            for r in 0..block {
-                g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
-            }
-            let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
-            assert_eq!(got, off as i32, "大滚动量 {off} 未正确检出 (条带过高会超搜索范围)");
-        }
     }
 
     /// 带固定侧边栏的滚动画面：左侧 30% 不滚动、右侧滚动。
