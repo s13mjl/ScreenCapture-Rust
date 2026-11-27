@@ -93,3 +93,15 @@
 9. **`0x02A3`（WM_MOUSELEAVE）不在 windows-rs 常量里**，`TrackMouseEvent` + 原始消息号可用。
 10. **原生 EDIT 作为顶层窗口时 `WM_CTLCOLOREDIT` 发给 owner**，
     因此遮罩/钉图窗口需要转交 `textedit::handle_ctl_color`；返回的画刷必须长期存活（缓存）。
+11. **同一个 DC 上混用 GDI 与 GDI+ 必须先 `GdiFlush()`**。`BitBlt` 是批处理的，
+    GDI+ 合成时会读到尚未落盘的旧像素 —— 表现为文字/图标发虚、缺角、偶尔整块不显示。
+    正确顺序：先做完全部 `BitBlt` → `GdiFlush()` → 再用 `Graphics::from_hdc` 绘制。
+12. **描边是居中对齐的**：1.5px 的选区边框会跨出矩形约 1px。
+    失效区域若只取"旧矩形 ∪ 新矩形"，拖动时每个中间位置都会残留一条 1px 蓝色残影 ——
+    失效区域必须按描边宽度外扩（本实现外扩 2px）。
+13. **置顶窗口之间的顺序不稳**：其它 `WS_EX_TOPMOST` 窗口（悬浮面板、助手、输入法）
+    在激活或被插入时会跑到遮罩前面，表现为选区/工具条"被盖住、像没渲染"。
+    需要周期性（100ms）`SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` 重新压制，
+    并且在每次显示气泡后立刻再压制一次。
+14. **Qt 的 `mouseReleaseEvent` 每次都会重新 `confirmPos()` + `show()` 工具条**
+    （不是只在首次框选时）；漏掉这一步会导致"移动选区后工具条不再出现"。

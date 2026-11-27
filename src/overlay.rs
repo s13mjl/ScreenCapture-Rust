@@ -28,6 +28,7 @@ pub const ST_TOOL: i32 = 2;
 const TIMER_HOVER: usize = 1;
 const TIMER_TOPMOST: usize = 3;
 const TIMER_AUTOEXIT: usize = 4;
+const TIMER_AUTO: usize = 5;
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -60,6 +61,8 @@ pub struct Overlay {
     scale_s: f32,
     first_painted: bool,
     logged_first_frame: bool,
+    auto_step: i32,
+    auto_dir: String,
 }
 
 pub fn create() -> Option<HWND> {
@@ -113,6 +116,8 @@ impl Overlay {
             scale_s: scale(),
             first_painted: false,
             logged_first_frame: false,
+            auto_step: 0,
+            auto_dir: String::new(),
         };
         let hwnd = Window::create(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -143,6 +148,21 @@ impl Overlay {
 
     fn local(&self, x: i32, y: i32) -> Point {
         Point::new(x - self.ox, y - self.oy)
+    }
+
+    /// 把遮罩重新插回置顶组最前（其它置顶窗口/气泡会插到前面）
+    fn raise_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn invalidate(&self, r: Rect) {
@@ -663,16 +683,24 @@ impl Overlay {
             if !self.first_painted {
                 self.first_painted = true;
             }
-            // 1) 变暗背景（不透明拷贝，最快路径）
+            // 1) 先把所有 GDI 位块传送做完（不透明拷贝，最快路径）
             self.dark.blit_to(hdc, dirty.x, dirty.y, &dirty);
+            let has_inner = !self.mask.is_empty() && self.mask.intersects(&dirty);
+            if has_inner {
+                // 2) 选区恢复亮度
+                self.canvas.bg.blit_to(hdc, self.mask.x, self.mask.y, &self.mask);
+            }
+            // 关键：GDI 与 GDI+ 混用同一个 DC 时必须先 flush，
+            // 否则 GDI+ 合成时读到的是尚未落盘的旧像素（图标/文字会发虚或丢失）。
+            unsafe {
+                let _ = GdiFlush();
+            }
 
+            // 3) 之后全部交给 GDI+
             let g = Graphics::from_hdc(hdc);
             g.set_clip(&dirty);
 
-            if !self.mask.is_empty() && self.mask.intersects(&dirty) {
-                // 2) 选区恢复亮度
-                self.canvas.bg.blit_to(hdc, self.mask.x, self.mask.y, &self.mask);
-                // 3) 选区内的图形层 + 正在绘制元素 + 控制点
+            if has_inner {
                 let inner = self.mask.intersect(&dirty);
                 if !inner.is_empty() {
                     g.set_clip(&inner);
@@ -750,9 +778,14 @@ impl Overlay {
     }
 
     /// 选区变化时同时刷新旧/新的选区与尺寸文字
+    ///
+    /// 选区边框是 1.5px 描边、居中对齐的，会跨出选区矩形约 1px；
+    /// 少失效这 1px 就会在拖动时留下一条蓝色残影，所以这里外扩 2px。
     fn invalidate_mask_change(&mut self, old: Rect) {
-        let a = old.union(&self.mask);
-        let b = self.size_text_rect_of(&old).union(&self.size_text_rect_of(&self.mask));
+        let a = old.union(&self.mask).adjusted(-2, -2, 2, 2);
+        let b = self.size_text_rect_of(&old)
+            .union(&self.size_text_rect_of(&self.mask))
+            .adjusted(-2, -2, 2, 2);
         self.invalidate(a);
         self.invalidate(b);
     }
@@ -873,6 +906,8 @@ impl Overlay {
                     Some(name) => ui::tooltip_for(name),
                     None => Tooltip::hide(),
                 }
+                // 气泡是独立置顶窗口，插入后立即把遮罩压回最前
+                self.raise_topmost();
             }
             if idx >= 0 {
                 self.cursor = Cursor::Hand;
@@ -1085,14 +1120,14 @@ impl Overlay {
                         self.save_to_clipboard();
                         return;
                     }
-                    self.state = ST_TOOL;
-                    self.mouse_state = 0;
-                    self.show_bar();
-                    self.sync_undo_buttons();
-                    self.invalidate_all();
-                } else {
-                    self.invalidate_all();
                 }
+                // 与原版一致：每次松开都重新定位并显示工具条
+                // （按下时工具条会被隐藏，移动选区后必须重新出现）
+                self.state = ST_TOOL;
+                self.mouse_state = 0;
+                self.show_bar();
+                self.sync_undo_buttons();
+                self.invalidate_all();
             } else {
                 let old = self.cur_bounds();
                 self.canvas.on_mouse_release();
@@ -1285,6 +1320,10 @@ impl Handler for Overlay {
                     DefWindowProcW(hwnd, msg, wp, lp)
                 }
                 WM_TIMER => {
+                    if wp.0 == TIMER_AUTO {
+                        self.autopilot_step();
+                        return LRESULT(0);
+                    }
                     if wp.0 == TIMER_AUTOEXIT {
                         let _ = KillTimer(Some(hwnd), TIMER_AUTOEXIT);
                         window::log(&format!("自动退出 首帧后 {}ms", window::elapsed_ms()));
@@ -1292,7 +1331,6 @@ impl Handler for Overlay {
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_TOPMOST {
-                        let _ = KillTimer(Some(hwnd), TIMER_TOPMOST);
                         let _ = SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
@@ -1492,7 +1530,51 @@ impl Overlay {
         self.commit_editor();
         shot("09_text", self);
 
-        // ---- 12) 导出目标图
+        // 取消当前工具选择，回到 ST_TOOL
+        click_item!("text");
+
+        // ---- 12) 在工具条上逐个悬停（复现图标渲染问题）
+        let bar_pts: Vec<(i32, i32)> = match self.bar.as_ref() {
+            Some(bar) => (0..bar.items.len() as i32)
+                .map(|i| (bar.item_center_x(i, Point::new(0, 0)), bar.y + bar.h / 2))
+                .collect(),
+            None => Vec::new(),
+        };
+        // 每个按钮做多次小步移动，模拟真实鼠标（并触发气泡显示/隐藏）
+        for (cx, cy) in bar_pts {
+            let mut px = cx - 18;
+            while px <= cx + 18 {
+                self.on_mouse_move(px, cy);
+                unsafe {
+                    let _ = UpdateWindow(self.hwnd);
+                }
+                px += 3;
+            }
+        }
+        shot("10_bar_hover", self);
+
+        // ---- 13) 整体拖动选区（复现"划过泛蓝 + 工具条消失"）
+        self.on_mouse_move(700, 500);
+        window::log(&format!(
+            "移动前: state={} mouse_state={}",
+            self.state, self.mouse_state
+        ));
+        self.on_mouse_down(700, 500);
+        for i in 1..12 {
+            self.on_mouse_move(700 + i * 6, 500 + i * 3);
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
+        self.on_mouse_up(700 + 11 * 6, 500 + 11 * 3);
+        shot("11_mask_moved", self);
+        window::log(&format!(
+            "移动后: mask=({},{},{},{}) bar_visible={}",
+            self.mask.x, self.mask.y, self.mask.w, self.mask.h, self.bar_visible
+        ));
+        window::flush_log();
+
+        // ---- 14) 导出目标图
         let img = self.canvas.target_image(&self.mask);
         let _ = crate::win32::gdi::save_png(&format!("{}/09_target.png", dir), &img, 6);
         crate::win32::app::quit(0);
@@ -1542,10 +1624,21 @@ impl Overlay {
             );
             window::log(&format!("窗口显示完成 {}ms", window::elapsed_ms()));
 
-            // 首帧后再加固一次（新窗口激活可能插到前面）
-            let _ = SetTimer(Some(self.hwnd), TIMER_TOPMOST, 160, None);
+            // 持续压制：其它置顶窗口（悬浮面板、助手、输入法等）在激活或
+            // 显示气泡时可能插到遮罩前面，导致选区/工具条被盖住。
+            let _ = SetTimer(Some(self.hwnd), TIMER_TOPMOST, 100, None);
+            ui::set_topmost_owner(self.hwnd);
             // 枚举窗口（窗口高亮用）比较慢，放到首帧之后再跑
             let _ = PostMessageW(Some(self.hwnd), window::WM_APP_IDLE, WPARAM(0), LPARAM(0));
+            // 自动化测试用：真实鼠标巡航（悬停工具条 / 拖动选区）
+            if let Ok(dir) = std::env::var("SC_AUTOPILOT") {
+                self.auto_dir = dir;
+                self.auto_step = 0;
+                self.on_mouse_down(300, 240);
+                self.on_mouse_move(1100, 760);
+                self.on_mouse_up(1100, 760);
+                let _ = SetTimer(Some(self.hwnd), TIMER_AUTO, 70, None);
+            }
             // 自动化测试用：定时自动退出，便于采集内存/日志
             if let Ok(v) = std::env::var("SC_EXIT_AFTER_MS") {
                 if let Ok(ms) = v.parse::<u32>() {
@@ -1560,3 +1653,107 @@ impl Overlay {
 }
 
 
+
+// ---------------------------------------------------------------- 自动巡航（开发用）
+
+impl Overlay {
+    fn autopilot_shot(&mut self, name: &str) {
+        unsafe {
+            let _ = UpdateWindow(self.hwnd);
+        }
+        let dir = self.auto_dir.clone();
+        if dir.is_empty() {
+            return;
+        }
+        if let Some(bmp) = crate::win32::gdi::capture_screen(self.ox, self.oy, self.w, self.h) {
+            let _ = crate::win32::gdi::save_png(&format!("{}/{}.png", dir, name), &bmp, 6);
+        }
+    }
+
+    fn autopilot_step(&mut self) {
+        let buttons: Vec<(i32, i32)> = match self.bar.as_ref() {
+            Some(bar) => (0..bar.items.len() as i32)
+                .map(|i| (bar.item_center_x(i, Point::new(0, 0)), bar.y + bar.h / 2))
+                .collect(),
+            None => Vec::new(),
+        };
+        let n = buttons.len() as i32;
+        let step = self.auto_step;
+        self.auto_step += 1;
+
+        if step < n {
+            // 真实光标逐个悬停到按钮上（走真实的 WM_MOUSEMOVE + 气泡路径）
+            let (cx, cy) = buttons[step as usize];
+            unsafe {
+                let _ = SetCursorPos(cx + self.ox, cy + self.oy);
+            }
+            if step == n - 1 {
+                // 最后一个按钮，等一帧再截图
+            }
+            return;
+        }
+
+        if step == n {
+            self.autopilot_shot("A1_hover_end");
+            unsafe {
+                let _ = SetCursorPos(700 + self.ox, 500 + self.oy);
+            }
+            return;
+        }
+
+        if step == n + 1 {
+            // 真实按下
+            send_mouse(MOUSEEVENTF_LEFTDOWN);
+            return;
+        }
+
+        let drag_steps = 14;
+        if step < n + 2 + drag_steps {
+            let i = step - (n + 2);
+            unsafe {
+                let _ = SetCursorPos(700 + (i + 1) * 8 + self.ox, 500 + (i + 1) * 4 + self.oy);
+            }
+            if i == 6 {
+                self.autopilot_shot("A2_dragging");
+            }
+            return;
+        }
+
+        if step == n + 2 + drag_steps {
+            send_mouse(MOUSEEVENTF_LEFTUP);
+            return;
+        }
+
+        if step == n + 3 + drag_steps {
+            self.autopilot_shot("A3_released");
+            window::log(&format!(
+                "autopilot 结束: mask=({},{},{},{}) bar_visible={}",
+                self.mask.x, self.mask.y, self.mask.w, self.mask.h, self.bar_visible
+            ));
+            window::flush_log();
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_AUTO);
+            }
+            crate::win32::app::quit(0);
+        }
+    }
+}
+
+/// 发送鼠标按键（真实输入，落点由光标位置决定）
+fn send_mouse(flags: MOUSE_EVENT_FLAGS) {
+    unsafe {
+        let mut input = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        input.Anonymous.mi = MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: 0,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}

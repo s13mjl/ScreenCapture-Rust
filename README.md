@@ -239,6 +239,7 @@ $ rust-anything analyze ScreenCapture-origin --lang c
 | `SC_LOG=<文件>` | 诊断日志（内存缓冲、退出时一次写盘，不干扰性能测量） |
 | `SC_EXIT_AFTER_MS=<ms>` | 遮罩显示后定时自动退出，便于采集内存/耗时 |
 | `SC_LONG_SHOT=<文件>` | 导出长截图分层窗口的绘制表面（RGBA），离线核对合成结果 |
+| `SC_AUTOPILOT=<目录>` | **真实鼠标**自动巡航：用 `SetCursorPos` 逐个悬停工具条按钮、再用 `SendInput` 拖动选区，产出 `A1_hover_end` / `A2_dragging` / `A3_released` 三张截图（复现悬停与拖动类问题） |
 | `SC_CAPTUREBLT=1` | 抓屏时带 `CAPTUREBLT`（注意：DWM 下仍抓不到分层窗口） |
 
 交互流程自检产出的截图：

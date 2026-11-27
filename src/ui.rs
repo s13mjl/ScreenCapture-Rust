@@ -839,6 +839,32 @@ fn fill_round_circle(g: &Graphics, color: u32, x: f32, y: f32, d: f32) {
 
 static mut TOOLTIP_HWND: HWND = HWND(std::ptr::null_mut());
 static mut TIP_TEXT: Option<String> = None;
+/// 需要保持置顶的宿主窗口（遮罩层）
+static mut TOPMOST_OWNER: HWND = HWND(std::ptr::null_mut());
+
+pub fn set_topmost_owner(h: HWND) {
+    unsafe {
+        TOPMOST_OWNER = h;
+    }
+}
+
+/// 气泡是独立的置顶窗口，它的插入会打乱置顶顺序，
+/// 因此每次显示后都把宿主重新插回置顶组最前。
+fn reassert_owner() {
+    unsafe {
+        if TOPMOST_OWNER.0 != std::ptr::null_mut() {
+            let _ = SetWindowPos(
+                TOPMOST_OWNER,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 
 pub struct Tooltip;
 
@@ -887,6 +913,7 @@ impl Tooltip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
+            reassert_owner();
         }
     }
 
@@ -911,6 +938,7 @@ impl Tooltip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
+            reassert_owner();
         }
     }
 
