@@ -144,8 +144,8 @@ fn load_app_icon() -> HICON {
         let mut best = 0usize;
         let mut best_size = 0i32;
         for i in 0..count {
-            let off = 6 + i * 14;
-            if off + 14 > ICO.len() {
+            let off = 6 + i * 16;
+            if off + 16 > ICO.len() {
                 break;
             }
             let w = if ICO[off] == 0 { 256 } else { ICO[off] as i32 };
@@ -154,8 +154,8 @@ fn load_app_icon() -> HICON {
                 best = i;
             }
         }
-        let off = 6 + best * 14;
-        if off + 14 > ICO.len() {
+        let off = 6 + best * 16;
+        if off + 16 > ICO.len() {
             return HICON::default();
         }
         let bytes = u32::from_le_bytes([ICO[off + 8], ICO[off + 9], ICO[off + 10], ICO[off + 11]])

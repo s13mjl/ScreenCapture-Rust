@@ -109,6 +109,8 @@ pub struct LongCap {
     cap_started: bool,
     /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
     cap_timer_pending: bool,
+    /// 当前缩略图矩形（抓屏前临时抹掉用）
+    preview_rect: Rect,
 }
 
 pub fn create() -> Option<HWND> {
@@ -151,6 +153,7 @@ pub fn create() -> Option<HWND> {
         end_x: -1,
         cap_started: false,
         cap_timer_pending: false,
+        preview_rect: Rect::ZERO,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -203,6 +206,7 @@ impl LongCap {
         let s = scale();
         // 1) 清空
         self.surface.fill(0);
+        self.preview_rect = Rect::ZERO;
         // 2) 选区外变暗
         let m = self.mask;
         let dark = gfx::argb(120, 0, 0, 0);
@@ -298,6 +302,7 @@ impl LongCap {
                     g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
                     let pen = Pen::new(0xFF16_76FF, 1.0 * s);
                     g.draw_rect_i(&pen, &dst);
+                    self.preview_rect = dst;
                 }
             }
 
@@ -618,14 +623,26 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        let Some(img1) = self.img1.as_ref() else {
+        // 抓屏前临时抹掉预览：本窗口是 WS_EX_LAYERED 但没有 WS_EX_TRANSPARENT，
+        // BitBlt(SRCCOPY) 能抓到它的内容，预览会进结果图。
+        // 抹掉后推送，抓完立刻重绘恢复（同步，不依赖异步 WM_PAINT），
+        // 这样结果图没有预览，界面上预览也不会消失。
+        let had_preview = !self.preview_rect.is_empty();
+        if had_preview {
+            let pr = self.preview_rect;
+            self.surface_fill(pr.x, pr.y, pr.w, pr.h, 0);
+            self.push_surface();
+        }
+        let img2_opt =
+            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h);
+        if had_preview {
+            // 同步恢复：重新绘制整帧并推送，预览立刻回来
+            self.paint();
+        }
+        let Some(img2) = img2_opt else {
             return;
         };
-        // 预览画在分层窗口上；BitBlt(SRCCOPY) 抓不到分层窗口，
-        // 所以预览不会进结果图，不需要"临时抹掉预览"那套（反而让预览闪烁/消失）。
-        let Some(img2) =
-            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h)
-        else {
+        let Some(img1) = self.img1.as_ref() else {
             return;
         };
 
@@ -634,34 +651,54 @@ impl LongCap {
         if self.first_check {
             self.first_check = false;
             let mut first_y = -1i32;
-            let mut min_x = i32::MAX;
-            let mut max_x = -1i32;
             let mut diff_count = 0usize;
+            let w = img1.w as usize;
+            let mut col_diff = vec![0usize; w];
             {
                 let p1 = img1.pixels();
                 let p2 = img2.pixels();
-                let w = img1.w;
-                for y in 0..img1.h {
-                    let row = (y * w) as usize;
+                for y in 0..img1.h as usize {
+                    let row = y * w;
                     for x in 0..w {
-                        if p1[row + x as usize] != p2[row + x as usize] {
+                        if p1[row + x] != p2[row + x] {
                             diff_count += 1;
+                            col_diff[x] += 1;
                             if first_y < 0 {
-                                first_y = y;
-                            }
-                            if (x as i32) < min_x {
-                                min_x = x as i32;
-                            }
-                            if (x as i32) > max_x {
-                                max_x = x as i32;
+                                first_y = y as i32;
                             }
                         }
                     }
                 }
             }
             let total_px = (img1.w as usize * img1.h as usize).max(1);
-            if first_y < 0 || max_x < 0 || diff_count < total_px / 2000 {
+            if first_y < 0 || diff_count < total_px / 2000 {
                 return;
+            }
+            // 关键：匹配带取"差异最密集的连续列区间"，不要把固定列（侧边栏/
+            // 标题栏，差异为 0）混进来。混入固定列会让 SSD 曲线变平，
+            // 模板匹配挑到错误的 y → 固定画面被一遍遍追加（长串）。
+            let peak = *col_diff.iter().max().unwrap_or(&0);
+            let threshold = (peak / 3).max(1);
+            let mut min_x = i32::MAX;
+            let mut max_x = -1i32;
+            for (x, &c) in col_diff.iter().enumerate() {
+                if c >= threshold {
+                    if (x as i32) < min_x {
+                        min_x = x as i32;
+                    }
+                    if (x as i32) > max_x {
+                        max_x = x as i32;
+                    }
+                }
+            }
+            if max_x < 0 {
+                return;
+            }
+            // 至少取 24px 宽，保证匹配有足够纹理
+            if max_x - min_x + 1 < 24 {
+                let cx = (min_x + max_x) / 2;
+                min_x = (cx - 12).max(0);
+                max_x = (cx + 12).min(img1.w - 1);
             }
             self.start_y = first_y;
             self.start_x = min_x;
