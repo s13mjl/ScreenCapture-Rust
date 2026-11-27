@@ -170,30 +170,25 @@
     会得到几千像素高的缩略图，整块画到屏幕外 → 预览看不到。
     应取 `min(最大宽/图宽, 最大高/图高)` 作为缩放系数（高度上限约屏高 45%），
     再把目标矩形钳制在屏幕内；上方空间不足时改放工具条下方。
-31. **BitBlt 能抓到分层窗口；用 WDA_EXCLUDEFROMCAPTURE 从抓取中排除**：
-    独立 Win32 实验证实 `GetDC(NULL)+BitBlt(SRCCOPY)` 会抓到 `WS_EX_LAYERED`
-    窗口内容（加 `WS_EX_TRANSPARENT` 或 `CAPTUREBLT` 都不例外）。
-    正解是给长截图窗口调用 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`
-    （Win10 2004+）：实验证实设置后 BitBlt 完全抓不到该窗口，而窗口对用户
-    仍然完全可见。遮罩/工具条/缩略图因此天然不入镜。
-    **"抓屏前抹除+抓完重绘恢复"方案全部作废**：它让预览闪烁，且全屏
-    UpdateLayeredWindow 与 DWM 合成存在时序竞态，全屏大窗口下抹除不生效
-    （截出的图仍带预览方框），还引入过"底部黑块"回归。不要再用任何
-    抹除/恢复/快照方案。
-32. **差异区域只在第一次确定**：原版 `WinLong::capStep` 用 `static startY/startX/endX`，
-    `firstCheck` 只算一次，之后全程固定。改成"每帧重新分析"会让 start_y 漂移、
-    拼接位置忽大忽小 → **画面断裂**。第一次找差异时也要要求足够的差异像素量，
-    避免把动态小元素当成滚动区。
-33. **滚动拼接别加过度的匹配过滤**：判别度/误差阈值调过头会把正常滚动帧全跳过
-    （结果只剩初始截图），调太松又会让固定画面被拉长。最终采用：
-    `y == 0` 才跳过 + **滚动量稳定性检查**（新 y 超过上次 3 倍且 >200px 视为误匹配）。
-    这比 SSD 判别度直观可靠：真实滚轮的滚动量是稳定的，误匹配才会突然跳很远。
-    **匹配条带高度 strip_h 决定搜索范围 search = avail1 - strip_h + 1，不能调大**：
-    数值模拟证实 strip_h=320 时（屏高600、start_y=100）滚动 250/300/400px
-    全部误判成小 y（30/49/12）→ paint_start 偏上 → 固定画面反复粘贴；
-    strip_h=96 时 100~400px 全部正确。已有单元测试
-    `large_scroll_offsets_are_detected` 固化。
-34. **拼接公式验证**：`paint_start = result.h - (img1.h - y - start_y)`、
-    `new_h = paint_start + (img2.h - start_y)`，每次高度增量恰好等于滚动量 y。
-    用 H=600 / 连续 100,100,100,50 的滚动模拟验证过：600→700→800→900→950，无断裂。
-    所以断裂只可能来自 y 不准，不要去改公式。
+
+## 123057e 之后实验得出的结论（方案曾应用又整体回滚，备查）
+
+A. **BitBlt 能抓到分层窗口**：独立 Win32 实验证实 `GetDC(NULL)+BitBlt(SRCCOPY)`
+   会抓到 `WS_EX_LAYERED` 窗口内容，加 `WS_EX_TRANSPARENT` 或 `CAPTUREBLT`
+   都不例外。所以画在长截图遮罩窗口上的预览缩略图**可能进结果图**。
+   若要排除：`SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`
+   （Win10 2004+），实验证实设置后 BitBlt 完全抓不到该窗口、窗口对用户仍可见。
+   **当前代码在 longcap::create() 里保留了这一行。**
+
+B. **"抓屏前抹除预览+抓完重绘恢复"方案作废**：全屏 UpdateLayeredWindow 与
+   DWM 合成存在时序竞态，全屏尺寸下抹除不生效（截出的图仍带预览方框）；
+   每帧两次全屏重绘造成预览闪烁；快照方案还引入过"底部黑块"回归。
+   123057e~1406ef4 之间的多轮抹除/快照实现已全部回滚，不要再尝试。
+
+C. **匹配条带高度 strip_h 决定搜索范围** `search = avail1 - strip_h + 1`：
+   数值模拟证实 320 时（屏高600、start_y=100）滚动 250/300/400px 全部
+   误判成小 y → 固定画面反复粘贴；160（原版值）时约 341px 内正确。
+   123057e 用 160，保持不动。
+
+D. **拼接公式本身正确**：`paint_start = result.h - (img1.h - y - start_y)`，
+   模拟验证多次拼接增量为 y、无断裂无重复；问题只可能出在匹配 y 不准。

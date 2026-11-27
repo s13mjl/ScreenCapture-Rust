@@ -101,16 +101,12 @@ pub struct LongCap {
     area_h: i32,
     target_hwnd: HWND,
     first_check: bool,
-    /// 上一次成功拼接的滚动量（用于识别异常的误匹配）
-    last_scroll: i32,
     start_y: i32,
     start_x: i32,
     end_x: i32,
     cap_started: bool,
     /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
     cap_timer_pending: bool,
-    /// 当前缩略图矩形（抓屏前临时抹掉用）
-    preview_rect: Rect,
 }
 
 pub fn create() -> Option<HWND> {
@@ -147,13 +143,11 @@ pub fn create() -> Option<HWND> {
         area_h: 0,
         target_hwnd: HWND::default(),
         first_check: true,
-        last_scroll: 0,
         start_y: -1,
         start_x: 999999,
         end_x: -1,
         cap_started: false,
         cap_timer_pending: false,
-        preview_rect: Rect::ZERO,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -171,10 +165,13 @@ pub fn create() -> Option<HWND> {
     if hwnd.is_invalid() {
         return None;
     }
-    // 关键：把本窗口从所有屏幕抓取中排除（Win10 2004+）。
-    // 实测（独立 Win32 实验）：设置后 BitBlt(SRCCOPY) 无论是否带 CAPTUREBLT
-    // 都抓不到本窗口，窗口对用户仍然完全可见。这样遮罩/工具条/结果缩略图
-    // 天然不会进入任何一帧截图，抓屏前无需抹除，也不会闪烁。
+    // 代码已整体回滚到 123057e。唯一保留的一行新增：
+    // 把本窗口从所有屏幕抓取中排除（Win10 2004+）。独立实验证实：设置后
+    // BitBlt(SRCCOPY) 无论带不带 CAPTUREBLT 都抓不到本窗口，而窗口对用户
+    // 仍然完全可见。这样遮罩/工具条/结果缩略图不会进入任何一帧截图，
+    // 预览不会被截进结果图，也无需 123057e~1406ef4 间那些抹除/恢复方案
+    //（那批方案因 DWM 合成时序竞态全部失败，还引入过闪烁与黑块，已回滚）。
+    // 若连这一行也不想要，删除下面 3 行即可，其余代码与 123057e 完全一致。
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
@@ -213,7 +210,6 @@ impl LongCap {
         let s = scale();
         // 1) 清空
         self.surface.fill(0);
-        self.preview_rect = Rect::ZERO;
         // 2) 选区外变暗
         let m = self.mask;
         let dark = gfx::argb(120, 0, 0, 0);
@@ -273,43 +269,20 @@ impl LongCap {
                     let tw = (res.w as f32 * k).round().max(1.0) as i32;
                     let th = (res.h as f32 * k).round().max(1.0) as i32;
 
-                    // 预览始终显示：优先放不与选区相交的位置；
-                    // 选区太大时选"与选区相交最少"的位置。
-                    // 抓屏前会临时把预览从分层窗口抹掉（见 cap_step），
-                    // 所以即使重叠也不会被截进结果图。
+                    // 优先放在工具条正上方；上方空间不够就放下方；再钳制到屏幕内
                     let gap = (3.0 * s) as i32;
-                    let cx = bar.x + bar.w / 2;
-                    let candidates = [
-                        Rect::new(cx - tw / 2, bar.y - th - gap, tw, th),
-                        Rect::new(cx - tw / 2, bar.y + bar.h + gap, tw, th),
-                        Rect::new(m.x - tw - gap, bar.y.min(self.h - th), tw, th),
-                        Rect::new(m.right() + gap, bar.y.min(self.h - th), tw, th),
-                    ];
-                    let in_screen = |r: &Rect| {
-                        r.x >= 0 && r.y >= 0 && r.x + r.w <= self.w && r.y + r.h <= self.h
-                    };
-                    let dst = candidates
-                        .into_iter()
-                        .filter(|r| in_screen(r))
-                        .min_by_key(|r| {
-                            let inter = r.intersect(&m);
-                            inter.w as i64 * inter.h as i64
-                        })
-                        .or_else(|| {
-                            // 全都超出屏幕时钳制到屏幕内
-                            let r = Rect::new(cx - tw / 2, bar.y - th - gap, tw, th);
-                            Some(Rect::new(
-                                r.x.clamp(0, (self.w - tw).max(0)),
-                                r.y.clamp(0, (self.h - th).max(0)),
-                                tw,
-                                th,
-                            ))
-                        })
-                        .unwrap();
+                    let mut tx = bar.x + (bar.w - tw) / 2;
+                    let mut ty = bar.y - th - gap;
+                    if ty < 0 {
+                        ty = bar.y + bar.h + gap;
+                    }
+                    tx = tx.clamp(0, (self.w - tw).max(0));
+                    ty = ty.clamp(0, (self.h - th).max(0));
+                    let dst = Rect::new(tx, ty, tw, th);
                     g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
+                    // 缩略图细边框，便于和背景区分
                     let pen = Pen::new(0xFF16_76FF, 1.0 * s);
                     g.draw_rect_i(&pen, &dst);
-                    self.preview_rect = dst;
                 }
             }
 
@@ -345,11 +318,7 @@ impl LongCap {
             }
         }
 
-        self.push_surface();
-    }
-
-    /// 把 surface 推送到分层窗口（DIB 直接作为表面）
-    fn push_surface(&self) {
+        // 推送到分层窗口（DIB 直接作为表面，无需再分配兼容位图）
         unsafe {
             let mut size = SIZE {
                 cx: self.w,
@@ -362,7 +331,7 @@ impl LongCap {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let r = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 None,
@@ -373,6 +342,9 @@ impl LongCap {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            if r.is_err() {
+                window::log(&format!("UpdateLayeredWindow 失败 {:?}", r.err()));
+            }
         }
     }
 
@@ -608,7 +580,6 @@ impl LongCap {
         // 手动滚动模式：不抢焦点、不自动发滚轮，只安装全局钩子监听用户滚轮。
         // 焦点留给目标窗口，用户滚哪里就滚哪个窗口。
         self.first_check = true;
-        self.last_scroll = 0;
         let hook_area = RECT {
             left: self.area_x,
             top: self.area_y,
@@ -630,137 +601,73 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        // 预览/遮罩/工具条不需要任何"抓屏前抹除"：本窗口在 create() 时已设置
-        // WDA_EXCLUDEFROMCAPTURE（实测：BitBlt 无论带不带 CAPTUREBLT 都抓不到
-        // 设置了该标志的窗口）。所以抓屏结果里天然没有本窗口的任何内容，
-        // 之前"抹除+全屏重绘恢复"方案既让预览闪烁，又因 DWM 合成时序竞态
-        // 根本抹不干净（截出的图仍带预览方框），还引入过黑块回归，已全部删除。
-        let img2_opt =
-            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h);
-        let Some(img2) = img2_opt else {
-            return;
-        };
         let Some(img1) = self.img1.as_ref() else {
             return;
         };
-
-        // 与原版一致：差异区域只在第一次确定，之后全程固定。
-        // 每帧重算会让 start_y 漂移，拼接位置忽大忽小 → 画面断裂。
+        let Some(img2) =
+            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h)
+        else {
+            return;
+        };
         if self.first_check {
             self.first_check = false;
-            let mut first_y = -1i32;
-            let mut diff_count = 0usize;
-            let w = img1.w as usize;
-            let mut col_diff = vec![0usize; w];
-            {
-                let p1 = img1.pixels();
-                let p2 = img2.pixels();
-                for y in 0..img1.h as usize {
-                    let row = y * w;
-                    for x in 0..w {
-                        if p1[row + x] != p2[row + x] {
-                            diff_count += 1;
-                            col_diff[x] += 1;
-                            if first_y < 0 {
-                                first_y = y as i32;
-                            }
+            let mut first_y = -1;
+            let mut min_x = i32::MAX;
+            let mut max_x = -1;
+            let p1 = img1.pixels();
+            let p2 = img2.pixels();
+            let w = img1.w;
+            for y in 0..img1.h {
+                let row = (y * w) as usize;
+                for x in 0..w {
+                    if p1[row + x as usize] != p2[row + x as usize] {
+                        if first_y == -1 {
+                            first_y = y;
+                        }
+                        if x < min_x {
+                            min_x = x;
+                        }
+                        if x > max_x {
+                            max_x = x;
                         }
                     }
                 }
             }
-            let total_px = (img1.w as usize * img1.h as usize).max(1);
-            if first_y < 0 || diff_count < total_px / 2000 {
+            if first_y == -1 || max_x < 0 {
                 return;
-            }
-            // 关键：匹配带取"差异最密集的连续列区间"，不要把固定列（侧边栏/
-            // 标题栏，差异为 0）混进来。混入固定列会让 SSD 曲线变平，
-            // 模板匹配挑到错误的 y → 固定画面被一遍遍追加（长串）。
-            let peak = *col_diff.iter().max().unwrap_or(&0);
-            let threshold = (peak / 3).max(1);
-            let mut min_x = i32::MAX;
-            let mut max_x = -1i32;
-            for (x, &c) in col_diff.iter().enumerate() {
-                if c >= threshold {
-                    if (x as i32) < min_x {
-                        min_x = x as i32;
-                    }
-                    if (x as i32) > max_x {
-                        max_x = x as i32;
-                    }
-                }
-            }
-            if max_x < 0 {
-                return;
-            }
-            // 至少取 24px 宽，保证匹配有足够纹理
-            if max_x - min_x + 1 < 24 {
-                let cx = (min_x + max_x) / 2;
-                min_x = (cx - 12).max(0);
-                max_x = (cx + 12).min(img1.w - 1);
             }
             self.start_y = first_y;
             self.start_x = min_x;
             self.end_x = max_x;
         }
-
-        // 后续帧：检查是否还在滚动。两帧完全相同 = 用户停了或已到底。
         let sy = self.start_y.max(0) as u32;
         let sx = self.start_x.max(0) as u32;
         let sw = ((self.end_x - self.start_x + 1).max(1)) as u32;
+        let strip_h = 160.min(img2.h - self.start_y).max(1) as u32;
 
-        if sy >= img2.h as u32 || sx + sw > img1.w as u32 || sy >= img1.h as u32 {
-            return;
-        }
-        let avail1 = img1.h - self.start_y;
-        let avail2 = img2.h - self.start_y;
-        if avail1 <= 0 || avail2 <= 0 {
-            return;
-        }
-        // 匹配条带高度决定最大可检出滚动量: search = avail1 - strip_h + 1。
-        // strip_h=320 时, 屏幕高600且 start_y=100 的场景最多只能检出 181px,
-        // 手动滚轮一次常滚 300px+ 会超出范围 -> 匹配器返回错误的小 y
-        // -> paint_start 偏上 -> 固定区被反复粘贴成一长串。
-        // 取 96: 可检出上限约 405px, 覆盖绝大多数滚轮滚动且纹理仍足够。
-        let strip_h = 96.min(avail2).max(1) as u32;
+        // img11: img1 从 start_y 到底；img22: img2 的 start_y 起 160 行
         let (g1, g2) = match (
-            grayscale_region(img1, sx, sy, sw, avail1 as u32),
+            grayscale_region(img1, sx, sy, sw, (img1.h - self.start_y) as u32),
             grayscale_region(&img2, sx, sy, sw, strip_h),
         ) {
             (Some(a), Some(b)) => (a, b),
             _ => return,
         };
-        let (y, _, _) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
-        // 与原版一致：y==0 表示"没有新内容"。只用这一条判断，
-        // 之前的判别度/误差阈值把正常滚动也过滤掉了（长截图完全失效）。
+        let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
         if y == 0 {
+            // 手动滚动：没有新内容就什么都不做（不提示、不停止，由用户自己决定何时保存）
             return;
         }
-        let g1_rows = g1.len() as i32 / sw as i32;
-        if y >= g1_rows {
-            return;
-        }
-        // 防固定画面被拉成长串：滚动量应稳定。
-        // 若某次匹配出的 y 远超上次（>3倍且>200px），几乎肯定是误匹配
-        // （固定列让 SSD 平坦，匹配器挑了个很远的位置），拒绝这一帧。
-        // 首次滚动不设上限（last_scroll==0）。
-        if self.last_scroll > 0 && y > self.last_scroll.saturating_mul(3).max(200) {
-            return;
-        }
-
-        // 拼接：paintStart = 结果高度 - (上一帧高度 - 匹配偏移 - 差异起始行)
         let result = self.img_result.as_ref().unwrap();
         let paint_start = result.h - (img1.h - y - self.start_y);
-        if paint_start < 0 || paint_start > result.h {
-            return;
-        }
-        let new_h = paint_start + avail2;
+        let new_h = paint_start + (img2.h - self.start_y);
         let new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-        let src = Rect::new(0, self.start_y, img2.w, avail2);
+        // 新抓取的底部
+        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
         img2.blit_to(new_img.hdc, 0, paint_start, &src);
         self.img1 = Some(img2);
         self.img_result = Some(new_img);
-        self.last_scroll = y;
         self.invalidate_all();
     }
 
@@ -830,11 +737,11 @@ fn grayscale_region(
 }
 
 /// 在 g1 中找出与 g2 最相似的起始行（SSD 最小），多线程
-fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i32, u64, u64) {
+fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i32 {
     let h1 = (g1.len() as i32) / w;
     let search = h1 - block_h + 1;
     if search <= 0 {
-        return (0, u64::MAX, u64::MAX);
+        return 0;
     }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -844,7 +751,7 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i
     let w_usize = w as usize;
     let bh = block_h as usize;
 
-    let mut results: Vec<(i32, u64, u64)> = Vec::new();
+    let mut results: Vec<(i32, u64)> = Vec::new();
     std::thread::scope(|sc| {
         let mut handles = Vec::new();
         for t in 0..threads {
@@ -858,11 +765,9 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i
             handles.push(sc.spawn(move || {
                 let mut best_y = start;
                 let mut best = u64::MAX;
-                let mut second = u64::MAX;
                 for y in start..end {
-                    let base = y as usize * w_usize;
                     let mut err: u64 = 0;
-                    let mut aborted = false;
+                    let base = y as usize * w_usize;
                     for row in 0..bh {
                         let r1 = base + row * w_usize;
                         let r2 = row * w_usize;
@@ -872,25 +777,16 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i
                             let d = a[i] as i32 - b[i] as i32;
                             err += (d * d) as u64;
                         }
-                        // 提前退出只用于跳过不可能成为最佳/次佳的候选，
-                        // 该截断值不参与 second 比较（否则判别度会被虚高）。
-                        if err >= second {
-                            aborted = true;
+                        if err > best {
                             break;
                         }
                     }
-                    if aborted {
-                        continue;
-                    }
                     if err < best {
-                        second = best;
                         best = err;
                         best_y = y;
-                    } else if err < second {
-                        second = err;
                     }
                 }
-                (best_y, best, second)
+                (best_y, best)
             }));
         }
         for h in handles {
@@ -901,8 +797,9 @@ fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> (i
     });
     results
         .into_iter()
-        .min_by_key(|(_, e, _)| *e)
-        .unwrap_or((0, u64::MAX, u64::MAX))
+        .min_by_key(|(_, e)| *e)
+        .map(|(y, _)| y)
+        .unwrap_or(0)
 }
 
 impl Handler for LongCap {
@@ -1149,26 +1046,8 @@ mod tests {
             for r in 0..block {
                 g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
             }
-            let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+            let got = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
             assert_eq!(got, off as i32, "offset {off} 未正确匹配");
-        }
-    }
-
-    /// 回归测试：大滚动量必须能被正确检出。
-    /// strip_h 决定搜索范围 search = avail1 - strip_h + 1；把它调大到 320 时
-    /// 滚动 250/300/400px 全部误判成小 y, 固定画面被反复粘贴成一长串。
-    /// strip_h=96 时这些都应精确匹配。
-    #[test]
-    fn large_scroll_offsets_are_detected() {
-        let (w, h, block) = (64usize, 500usize, 96usize);
-        let g1 = pattern(w, h);
-        for off in [100usize, 250, 300, 400] {
-            let mut g2 = vec![0u8; w * block];
-            for r in 0..block {
-                g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
-            }
-            let (got, _, _) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
-            assert_eq!(got, off as i32, "大滚动量 {off} 未正确检出");
         }
     }
 
@@ -1177,44 +1056,6 @@ mod tests {
         let (w, h, block) = (32usize, 300usize, 160usize);
         let g1 = pattern(w, h);
         let g2 = g1[0..w * block].to_vec();
-        assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32).0, 0);
-    }
-
-    /// 带固定侧边栏的滚动画面：左侧 30% 不滚动、右侧滚动。
-    /// 判别度检查必须放行这种正常滚动（否则长截图完全失效）。
-    #[test]
-    fn scrolling_with_fixed_sidebar_is_accepted() {
-        let (w, h, block) = (64usize, 600usize, 160usize);
-        let fixed = w * 30 / 100;
-        let scroll_off = 37usize;
-        let mut g1 = pattern(w, h);
-        // 侧边栏在 g1/g2 中完全相同：把 g2 的左 fixed 列填成 g1 顶部对应列
-        let mut g2 = vec![0u8; w * block];
-        for r in 0..block {
-            for x in 0..w {
-                g2[r * w + x] = if x < fixed {
-                    g1[r * w + x] // 固定列
-                } else {
-                    g1[(scroll_off + r) * w + x] // 滚动列
-                };
-            }
-        }
-        let (got, best, second) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
-        assert_eq!(got, scroll_off as i32, "带固定列的滚动应匹配到正确偏移");
-        let discriminative = second.saturating_mul(100) > best.saturating_mul(108);
-        assert!(discriminative, "正常滚动应通过判别度检查，不能被过滤");
-    }
-
-    /// 固定画面（纯色带）时 SSD 完全平坦：最佳与次佳相等，
-    /// 判别度检查必须能识别这种"匹配不可信"的情况。
-    #[test]
-    fn flat_scene_is_not_discriminative() {
-        let (w, h, block) = (32usize, 300usize, 160usize);
-        let g1 = vec![100u8; w * h]; // 整幅纯色 = 固定不变的画面
-        let g2 = vec![100u8; w * block];
-        let (_, best, second) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
-        assert_eq!(best, second, "纯色画面应所有候选误差相同");
-        let discriminative = second.saturating_mul(100) > best.saturating_mul(125);
-        assert!(!discriminative, "纯色画面不应被认为是可信匹配");
+        assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32), 0);
     }
 }
