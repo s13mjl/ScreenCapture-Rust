@@ -107,6 +107,8 @@ pub struct LongCap {
     cap_started: bool,
     /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
     cap_timer_pending: bool,
+    /// 当前缩略图在分层窗口表面的矩形（抓屏前临时抹掉用）
+    preview_rect: Rect,
 }
 
 pub fn create() -> Option<HWND> {
@@ -148,6 +150,7 @@ pub fn create() -> Option<HWND> {
         end_x: -1,
         cap_started: false,
         cap_timer_pending: false,
+        preview_rect: Rect::ZERO,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -200,6 +203,7 @@ impl LongCap {
         let s = scale();
         // 1) 清空
         self.surface.fill(0);
+        self.preview_rect = Rect::ZERO;
         // 2) 选区外变暗
         let m = self.mask;
         let dark = gfx::argb(120, 0, 0, 0);
@@ -259,9 +263,10 @@ impl LongCap {
                     let tw = (res.w as f32 * k).round().max(1.0) as i32;
                     let th = (res.h as f32 * k).round().max(1.0) as i32;
 
-                    // 候选位置：上方 / 下方 / 选区左侧 / 选区右侧。
-                    // 必须完全避开选区：否则抓屏(capture_screen)会把预览画面
-                    // 一起抓进结果图（用户看到结果里出现缩略图）。
+                    // 预览始终显示：优先放不与选区相交的位置；
+                    // 选区太大时选"与选区相交最少"的位置。
+                    // 抓屏前会临时把预览从分层窗口抹掉（见 cap_step），
+                    // 所以即使重叠也不会被截进结果图。
                     let gap = (3.0 * s) as i32;
                     let cx = bar.x + bar.w / 2;
                     let candidates = [
@@ -270,18 +275,31 @@ impl LongCap {
                         Rect::new(m.x - tw - gap, bar.y.min(self.h - th), tw, th),
                         Rect::new(m.right() + gap, bar.y.min(self.h - th), tw, th),
                     ];
-                    let dst = candidates.into_iter().find(|r| {
-                        r.x >= 0
-                            && r.y >= 0
-                            && r.x + r.w <= self.w
-                            && r.y + r.h <= self.h
-                            && !r.intersects(&m)
-                    });
-                    if let Some(dst) = dst {
-                        g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
-                        let pen = Pen::new(0xFF16_76FF, 1.0 * s);
-                        g.draw_rect_i(&pen, &dst);
-                    }
+                    let in_screen = |r: &Rect| {
+                        r.x >= 0 && r.y >= 0 && r.x + r.w <= self.w && r.y + r.h <= self.h
+                    };
+                    let dst = candidates
+                        .into_iter()
+                        .filter(|r| in_screen(r))
+                        .min_by_key(|r| {
+                            let inter = r.intersect(&m);
+                            inter.w as i64 * inter.h as i64
+                        })
+                        .or_else(|| {
+                            // 全都超出屏幕时钳制到屏幕内
+                            let r = Rect::new(cx - tw / 2, bar.y - th - gap, tw, th);
+                            Some(Rect::new(
+                                r.x.clamp(0, (self.w - tw).max(0)),
+                                r.y.clamp(0, (self.h - th).max(0)),
+                                tw,
+                                th,
+                            ))
+                        })
+                        .unwrap();
+                    g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
+                    let pen = Pen::new(0xFF16_76FF, 1.0 * s);
+                    g.draw_rect_i(&pen, &dst);
+                    self.preview_rect = dst;
                 }
             }
 
@@ -317,7 +335,11 @@ impl LongCap {
             }
         }
 
-        // 推送到分层窗口（DIB 直接作为表面，无需再分配兼容位图）
+        self.push_surface();
+    }
+
+    /// 把 surface 推送到分层窗口（DIB 直接作为表面）
+    fn push_surface(&self) {
         unsafe {
             let mut size = SIZE {
                 cx: self.w,
@@ -330,7 +352,7 @@ impl LongCap {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let r = UpdateLayeredWindow(
+            let _ = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 None,
@@ -341,9 +363,6 @@ impl LongCap {
                 Some(&blend),
                 ULW_ALPHA,
             );
-            if r.is_err() {
-                window::log(&format!("UpdateLayeredWindow 失败 {:?}", r.err()));
-            }
         }
     }
 
@@ -600,6 +619,15 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
+        // 抓屏前把预览画面从分层窗口临时抹掉，避免它被截进结果图。
+        // 抹掉的区域在选区外（或尽量小地重叠），用户几乎察觉不到；
+        // 抓完后的 invalidate_all 会触发重绘，预览立即回来。
+        // 注意：必须在借用 img1 之前做，否则借用冲突。
+        let pr = self.preview_rect;
+        if !pr.is_empty() {
+            self.surface_fill(pr.x, pr.y, pr.w, pr.h, 0);
+            self.push_surface();
+        }
         let Some(img1) = self.img1.as_ref() else {
             return;
         };
@@ -642,7 +670,7 @@ impl LongCap {
         // 这种情况必须跳过，否则窄差异带会误匹配出很大的 y，
         // 把固定画面一遍遍追加，变成"拉下来的一大串"。
         let total_px = (img1.w as usize * img1.h as usize).max(1);
-        if first_y < 0 || max_x < 0 || diff_count < total_px / 500 {
+        if first_y < 0 || max_x < 0 || diff_count < total_px / 5000 {
             self.img1 = Some(img2);
             return;
         }
@@ -672,15 +700,15 @@ impl LongCap {
             _ => return,
         };
         let (y, err, second) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
-        let max_err = sw as u64 * strip_h as u64 * 12;
         let g1_rows = g1.len() as i32 / sw as i32;
-        // 判别度：最佳必须明显优于次佳。
-        // 画面里若有大块固定内容（侧边栏/工具栏/标题栏），匹配带混入固定列后
-        // SSD 会非常平坦——每个候选 y 的误差都差不多，find_most_similar 会返回
-        // 一个随机的 y，一次就追加一大串（用户说的"固定画面被拉长"）。
-        // 此时 second 与 best 接近，据此跳过该帧。
-        let discriminative = second.saturating_mul(100) > err.saturating_mul(125); // second > 1.25*best
-        if y < 4 || err > max_err || y >= g1_rows || !discriminative {
+        // 检查要宽松：之前用 平均灰度差<3.5 + y>=4 + second>1.25*best 三重过滤，
+        // 正常滚动的帧全部被跳过 → 结果图始终是初始那张普通截图。
+        // 现在只保留两个底线：
+        //  a) 误差上限放宽到平均灰度差 < 20（容忍抗锯齿/平滑滚动/动态元素）
+        //  b) 判别度：最佳优于次佳 8% 即可（防止平坦 SSD 误匹配），门槛很低
+        let max_err = sw as u64 * strip_h as u64 * 400;
+        let discriminative = second.saturating_mul(100) > err.saturating_mul(108);
+        if y == 0 || err > max_err || y >= g1_rows || !discriminative {
             self.img1 = Some(img2);
             return;
         }
@@ -1093,6 +1121,31 @@ mod tests {
         let g1 = pattern(w, h);
         let g2 = g1[0..w * block].to_vec();
         assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32).0, 0);
+    }
+
+    /// 带固定侧边栏的滚动画面：左侧 30% 不滚动、右侧滚动。
+    /// 判别度检查必须放行这种正常滚动（否则长截图完全失效）。
+    #[test]
+    fn scrolling_with_fixed_sidebar_is_accepted() {
+        let (w, h, block) = (64usize, 600usize, 160usize);
+        let fixed = w * 30 / 100;
+        let scroll_off = 37usize;
+        let mut g1 = pattern(w, h);
+        // 侧边栏在 g1/g2 中完全相同：把 g2 的左 fixed 列填成 g1 顶部对应列
+        let mut g2 = vec![0u8; w * block];
+        for r in 0..block {
+            for x in 0..w {
+                g2[r * w + x] = if x < fixed {
+                    g1[r * w + x] // 固定列
+                } else {
+                    g1[(scroll_off + r) * w + x] // 滚动列
+                };
+            }
+        }
+        let (got, best, second) = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+        assert_eq!(got, scroll_off as i32, "带固定列的滚动应匹配到正确偏移");
+        let discriminative = second.saturating_mul(100) > best.saturating_mul(108);
+        assert!(discriminative, "正常滚动应通过判别度检查，不能被过滤");
     }
 
     /// 固定画面（纯色带）时 SSD 完全平坦：最佳与次佳相等，
