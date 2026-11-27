@@ -397,6 +397,7 @@ impl Overlay {
     // ------------------------------------------------------------ 工具条
 
     fn show_bar(&mut self) {
+        let was_visible = self.bar_visible;
         if self.bar.is_none() {
             let mut b = MainBar::new(false);
             b.x = 0;
@@ -405,9 +406,21 @@ impl Overlay {
             self.sync_undo_buttons();
         }
         self.bar_visible = true;
+        let old = self.bar.as_ref().map(|b| b.rect());
         self.confirm_bar_pos();
         let r = self.bar.as_ref().unwrap().rect();
-        self.invalidate(r);
+        // 位置变化时，旧位置也要失效（否则会留下一个"工具条残影"）
+        match old {
+            Some(o) if o != r => {
+                self.invalidate(o.adjusted(-2, -2, 2, 2));
+                self.invalidate(r.adjusted(-2, -2, 2, 2));
+            }
+            _ => {
+                if !was_visible {
+                    self.invalidate(r.adjusted(-2, -2, 2, 2));
+                }
+            }
+        }
     }
 
     fn confirm_bar_pos(&mut self) {
@@ -982,7 +995,7 @@ impl Overlay {
                 }
             }
             if !rect_to_update.is_empty() {
-                self.invalidate(rect_to_update);
+                self.invalidate(rect_to_update.adjusted(-2, -2, 2, 2));
                 match hovered_name {
                     Some(name) => ui::tooltip_for(name),
                     None => Tooltip::hide(),
@@ -1066,8 +1079,14 @@ impl Overlay {
                 let p = window::screen_cursor_pos();
                 self.pi_cursor = Point::new(p.x - self.ox, p.y - self.oy);
                 self.pi_rect = self.pixel_info_rect(self.pi_cursor.x, self.pi_cursor.y);
-                // 累积脏区：即使某次移动的重绘被吞掉，下一次也会把整段轨迹一起重画
-                self.pi_dirty = self.pi_dirty.union(&old).union(&self.pi_rect);
+                // 累积脏区：即使某次移动的重绘被吞掉，下一次也会把整段轨迹一起重画。
+                // 外扩 2px 是必须的：放大镜的黑色边框是 1px 居中描边，
+                // 有半个像素画在框外，只失效框本身会留下一条黑线（"边框拖影"）。
+                self.pi_dirty = self
+                    .pi_dirty
+                    .union(&old)
+                    .union(&self.pi_rect)
+                    .adjusted(-2, -2, 2, 2);
                 if window::log_on() {
                     self.trace(format!(
                         "MOVE pi: old=({},{}) new=({},{})",
@@ -1187,6 +1206,96 @@ impl Overlay {
         bad
     }
 
+    /// 检查每个旧放大镜框"外圈 2/4/6px"是否等于期望背景（专门查边框拖影）
+    fn check_rings(&self, rects: &[Rect]) -> (usize, usize) {
+        let Some(back) = self.back.as_ref() else {
+            return (usize::MAX, 0);
+        };
+        let bg = self.canvas.bg.pixels();
+        let px = back.pixels();
+        let m = self.mask;
+        let mut bad = 0usize;
+        let mut total = 0usize;
+        for r in rects {
+            // 当前放大镜本身合法，跳过
+            if r.intersect(&self.pi_rect).is_empty() == false {
+                continue;
+            }
+            let probe = |x: i32, y: i32, bad: &mut usize, total: &mut usize| {
+                if x < 1 || y < 1 || x >= self.w - 1 || y >= self.h - 1 {
+                    return;
+                }
+                if self.bar_visible {
+                    if let Some(b) = self.bar.as_ref() {
+                        if b.rect().adjusted(-4, -4, 4, 4).contains(Point::new(x, y)) {
+                            return;
+                        }
+                    }
+                }
+                // 跳过选区边框与尺寸文字（它们是合法内容）
+                if !m.is_empty() {
+                    let near_edge = (x - m.x).abs() <= 3
+                        || (x - (m.x + m.w)).abs() <= 3
+                        || (y - m.y).abs() <= 3
+                        || (y - (m.y + m.h)).abs() <= 3;
+                    if near_edge {
+                        return;
+                    }
+                    if self
+                        .size_text_rect_of(&m)
+                        .adjusted(-3, -3, 3, 3)
+                        .contains(Point::new(x, y))
+                    {
+                        return;
+                    }
+                }
+                let idx = (y * self.w + x) as usize;
+                let c = bg[idx];
+                let inside = !m.is_empty()
+                    && x >= m.x
+                    && x < m.x + m.w
+                    && y >= m.y
+                    && y < m.y + m.h;
+                let exp = if inside {
+                    c
+                } else {
+                    0xFF00_0000
+                        | ((((c >> 16) & 0xFF) * 135 / 255) << 16)
+                        | ((((c >> 8) & 0xFF) * 135 / 255) << 8)
+                        | ((c & 0xFF) * 135 / 255)
+                };
+                let got = px[idx];
+                let d = (0..3)
+                    .map(|k| {
+                        let sh = k * 8;
+                        (((exp >> sh) & 0xFF) as i32 - ((got >> sh) & 0xFF) as i32).abs()
+                    })
+                    .sum::<i32>();
+                *total += 1;
+                if d > 24 {
+                    if *bad < 8 {
+                        window::log(&format!(
+                            "  外圈残留 ({},{}) 期望 {:08X} 实际 {:08X}",
+                            x, y, exp, got
+                        ));
+                    }
+                    *bad += 1;
+                }
+            };
+            for d in [2, 4, 6] {
+                for i in 0..5 {
+                    let fx = r.x + r.w * (2 * i + 1) / 10;
+                    let y = r.y + r.h * (2 * i + 1) / 10;
+                    probe(fx, r.y - d, &mut bad, &mut total); // 上
+                    probe(fx, r.y + r.h + d, &mut bad, &mut total); // 下
+                    probe(r.x - d, y, &mut bad, &mut total); // 左
+                    probe(r.x + r.w + d, y, &mut bad, &mut total); // 右
+                }
+            }
+        }
+        (bad, total)
+    }
+
     /// 当前悬停元素的包围盒
     fn hover_bounds(&self) -> Rect {
         match self.canvas.hover.and_then(|i| self.canvas.shapes.get(i)) {
@@ -1256,12 +1365,9 @@ impl Overlay {
             self.invalidate(old);
             self.mask_press(x, y);
         } else if self.state <= ST_TOOL {
-            if let Some(b) = self.bar.as_ref() {
-                if !b.rect().is_empty() {
-                    // ToolMain::hide()
-                    self.hide_bar();
-                }
-            }
+            // 原版在按下时会隐藏工具条、松开再显示；这里改为始终可见，
+            // 避免任何"隐藏之后没能恢复"的窗口期（松开时仍会重新定位）。
+            Tooltip::hide();
             self.mask_press(x, y);
         } else {
             let new_kind = self.current_new_kind();
@@ -1922,6 +2028,8 @@ impl Overlay {
                     "放大镜扫动残留采样点: {}",
                     self.check_clean(&self.auto_visited)
                 ));
+                let (rb, rt) = self.check_rings(&self.auto_visited);
+                window::log(&format!("放大镜边框外圈残留: {}/{}", rb, rt));
                 for line in self.trace.iter() {
                     window::log(&format!("  TRACE {}", line));
                 }
