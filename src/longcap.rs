@@ -165,16 +165,6 @@ pub fn create() -> Option<HWND> {
     if hwnd.is_invalid() {
         return None;
     }
-    // 代码已整体回滚到 123057e。唯一保留的一行新增：
-    // 把本窗口从所有屏幕抓取中排除（Win10 2004+）。独立实验证实：设置后
-    // BitBlt(SRCCOPY) 无论带不带 CAPTUREBLT 都抓不到本窗口，而窗口对用户
-    // 仍然完全可见。这样遮罩/工具条/结果缩略图不会进入任何一帧截图，
-    // 预览不会被截进结果图，也无需 123057e~1406ef4 间那些抹除/恢复方案
-    //（那批方案因 DWM 合成时序竞态全部失败，还引入过闪烁与黑块，已回滚）。
-    // 若连这一行也不想要，删除下面 3 行即可，其余代码与 123057e 完全一致。
-    unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
     window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{}", hwnd.0, w, h));
     unsafe {
         let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
