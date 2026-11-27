@@ -4,6 +4,7 @@ version = "2.3.3"
 edition = "2021"
 description = "A fast, lightweight Windows screenshot tool (pure Rust rewrite of ScreenCapture)"
 license = "MIT"
+build = "build.rs"
 
 [[bin]]
 name = "ScreenCapture"

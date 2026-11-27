@@ -24,6 +24,56 @@ const ST_CAPLONG: i32 = 11;
 const TIMER_STEP: usize = 10;
 const TIMER_TOP: usize = 9;
 
+/// 用户自己滚动时，由全局低级鼠标钩子把这个消息投给长截图窗口
+const WM_APP_SCROLL: u32 = 0x8000 + 0x42;
+
+static mut MOUSE_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
+static mut HOOK_OWNER: HWND = HWND(std::ptr::null_mut());
+/// 只有光标落在抓取区域内才抓帧（屏幕坐标）；避免选区外滚动也触发
+static mut HOOK_AREA: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+
+/// 低级鼠标钩子：只监听滚轮，不拦截（CallNextHookEx 让滚轮继续传给目标窗口）。
+/// 原版是每 360ms 用 SendInput 自动滚，但那样滚轮发给了抢占焦点的遮罩自己，
+/// 目标窗口根本不滚。改成用户手动滚，遮罩不抢焦点，滚轮自然落到目标窗口。
+unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp.0 == WM_MOUSEWHEEL as usize {
+        let owner = HOOK_OWNER;
+        if !owner.0.is_null() && lp.0 != 0 {
+            let ms = &*(lp.0 as *const MSLLHOOKSTRUCT);
+            let a = HOOK_AREA;
+            if ms.pt.x >= a.left && ms.pt.x < a.right && ms.pt.y >= a.top && ms.pt.y < a.bottom {
+                let _ = PostMessageW(Some(owner), WM_APP_SCROLL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(Some(MOUSE_HOOK), code, wp, lp)
+}
+
+fn install_scroll_hook(hwnd: HWND, area: RECT) {
+    unsafe {
+        HOOK_AREA = area;
+    }
+    unsafe {
+        if !MOUSE_HOOK.0.is_null() {
+            return;
+        }
+        HOOK_OWNER = hwnd;
+        if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) {
+            MOUSE_HOOK = h;
+        }
+    }
+}
+
+fn uninstall_scroll_hook() {
+    unsafe {
+        if !MOUSE_HOOK.0.is_null() {
+            let _ = UnhookWindowsHookEx(MOUSE_HOOK);
+            MOUSE_HOOK = HHOOK(std::ptr::null_mut());
+            HOOK_OWNER = HWND(std::ptr::null_mut());
+        }
+    }
+}
+
 pub struct LongCap {
     hwnd: HWND,
     ox: i32,
@@ -64,7 +114,9 @@ pub fn create() -> Option<HWND> {
     let w = vr.right - vr.left;
     let h = vr.bottom - vr.top;
     let mut surface = Bitmap::new(w, h);
-    surface.fill(0);
+    // 初始必须非全透明：分层窗口 alpha=0 的区域鼠标消息会穿透，
+    // 否则窗口刚创建时收不到任何点击（"无法选中区域"）。
+    surface.fill(gfx::argb(120, 0, 0, 0));
 
     let ov = LongCap {
         hwnd: HWND::default(),
@@ -97,7 +149,7 @@ pub fn create() -> Option<HWND> {
         cap_started: false,
     };
     let hwnd = Window::create(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         WS_POPUP,
         RECT {
             left: vr.left,
@@ -132,17 +184,24 @@ impl LongCap {
         self.surface.fill(0);
         // 2) 选区外变暗
         let m = self.mask;
+        let dark = gfx::argb(120, 0, 0, 0);
         if m.is_empty() {
-            self.surface_fill(0, 0, self.w, self.h, gfx::argb(120, 0, 0, 0));
+            self.surface_fill(0, 0, self.w, self.h, dark);
         } else {
             // 上
-            self.surface_fill(0, 0, self.w, m.y, gfx::argb(120, 0, 0, 0));
+            self.surface_fill(0, 0, self.w, m.y, dark);
             // 下
-            self.surface_fill(0, m.y + m.h, self.w, self.h - (m.y + m.h), gfx::argb(120, 0, 0, 0));
+            self.surface_fill(0, m.y + m.h, self.w, self.h - (m.y + m.h), dark);
             // 左
-            self.surface_fill(0, m.y, m.x, m.h, gfx::argb(120, 0, 0, 0));
+            self.surface_fill(0, m.y, m.x, m.h, dark);
             // 右
-            self.surface_fill(m.x + m.w, m.y, self.w - (m.x + m.w), m.h, gfx::argb(120, 0, 0, 0));
+            self.surface_fill(m.x + m.w, m.y, self.w - (m.x + m.w), m.h, dark);
+            // 选区内：
+            //  * 尚未开始抓取 → alpha=1（几乎完全透明，但能接收鼠标点击，
+            //    否则用户点选区内的"开始"位置会穿透到下层窗口）
+            //  * 已经开始抓取 → alpha=0（完全穿透，让滚轮落到目标窗口）
+            let inner_alpha = if self.cap_started { 0 } else { 1 };
+            self.surface_fill(m.x, m.y, m.w, m.h, gfx::argb(inner_alpha, 0, 0, 0));
         }
 
         {
@@ -463,16 +522,10 @@ impl LongCap {
     }
 
     fn start_cap(&mut self) {
-        // 先让选区完全透明并推送到屏幕，否则像素对比不一致
-        self.surface_fill(
-            self.mask.x,
-            self.mask.y,
-            self.mask.w,
-            self.mask.h,
-            0,
-        );
-        self.paint();
+        // 先置标志再重绘：选区变成完全穿透，让滚轮落到目标窗口；
+        // 同时保证像素对比时选区内不含遮罩（BitBlt 本来就抓不到分层窗口）。
         self.cap_started = true;
+        self.paint();
 
         self.init_area();
         self.img1 = crate::win32::gdi::capture_screen(
@@ -483,50 +536,27 @@ impl LongCap {
         );
         self.img_result = self.img1.as_ref().map(|b| b.clone_bitmap());
 
-        unsafe {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            self.target_hwnd = WindowFromPoint(pt);
-            let _ = SetTimer(Some(self.hwnd), TIMER_STEP, 360, None);
-            let _ = SetCursorPos(pt.x + 1, pt.y + 1);
-        }
+        // 手动滚动模式：不抢焦点、不自动发滚轮，只安装全局钩子监听用户滚轮。
+        // 焦点留给目标窗口，用户滚哪里就滚哪个窗口。
+        self.first_check = true;
+        self.dismiss_time = 0;
+        let hook_area = RECT {
+            left: self.area_x,
+            top: self.area_y,
+            right: self.area_x + self.area_w,
+            bottom: self.area_y + self.area_h,
+        };
+        install_scroll_hook(self.hwnd, hook_area);
         self.invalidate_all();
     }
 
     fn stop_cap(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
+            let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
         }
+        uninstall_scroll_hook();
         self.invalidate_all();
-    }
-
-    fn timer_func(&mut self) {
-        unsafe {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let hwnd = WindowFromPoint(pt);
-            if hwnd != self.target_hwnd {
-                return;
-            }
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                ..Default::default()
-            };
-            input.Anonymous.mi = MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: (0u32).wrapping_sub(WHEEL_DELTA),
-                dwFlags: MOUSEEVENTF_WHEEL,
-                time: 0,
-                dwExtraInfo: 0,
-            };
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }
-        // 等滚动完成再截图
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_STEP + 1, 88, None);
-            let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
-        }
     }
 
     fn cap_step(&mut self) {
@@ -584,10 +614,8 @@ impl LongCap {
         };
         let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
         if y == 0 {
+            // 手动滚动：不自动停止，只累计"没变化"次数用于在界面上提示已触底
             self.dismiss_time += 1;
-            if self.dismiss_time > 2 {
-                self.stop_cap();
-            }
             return;
         }
         let result = self.img_result.as_ref().unwrap();
@@ -607,6 +635,7 @@ impl LongCap {
     }
 
     fn save_clipboard(&mut self) {
+        uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
             util::img_to_clipboard(img);
             crate::win32::app::quit(exit_code::CLIPBOARD);
@@ -614,6 +643,7 @@ impl LongCap {
     }
 
     fn save_file(&mut self) {
+        uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
             if util::save_to_file(img) {
                 crate::win32::app::quit(exit_code::SAVE_FILE);
@@ -622,6 +652,7 @@ impl LongCap {
     }
 
     fn pin(&mut self) {
+        uninstall_scroll_hook();
         let Some(img) = self.img_result.as_ref() else {
             return;
         };
@@ -798,7 +829,10 @@ impl Handler for LongCap {
                                     "clipboard" => self.save_clipboard(),
                                     "save" => self.save_file(),
                                     "pin" => self.pin(),
-                                    "close" => crate::win32::app::quit(exit_code::CLOSE),
+                                    "close" => {
+                                        uninstall_scroll_hook();
+                                        crate::win32::app::quit(exit_code::CLOSE)
+                                    }
                                     _ => {}
                                 }
                                 return LRESULT(0);
@@ -816,11 +850,17 @@ impl Handler for LongCap {
                     let _ = ReleaseCapture();
                     self.dragging = false;
                     if self.state < ST_CAPLONG {
+                        if self.mask.w < 8 || self.mask.h < 8 {
+                            // 太小的选区视为无效，重新框选
+                            self.mask = Rect::ZERO;
+                            self.invalidate_all();
+                            return LRESULT(0);
+                        }
                         self.mask = self.mask.normalized();
                         self.state = ST_CAPLONG;
-                        self.tip_visible = true;
-                        self.invalidate_all();
-                    } else if !self.cap_started {
+                        // 分层窗口 alpha=0 区域鼠标会穿透，第二次点击容易落到下层窗口；
+                        // 因此框选完成后直接进入抓取，不再要求用户点"开始"。
+                        // 这样也消除了"隐藏光标 + 点击穿透"导致的卡死。
                         self.tip_visible = false;
                         self.cursor = Cursor::Arrow;
                         self.init_tool();
@@ -829,11 +869,13 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
+                    uninstall_scroll_hook();
                     crate::win32::app::quit(exit_code::RIGHT_CLICK);
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
                     if wp.0 as u16 == VK_ESCAPE.0 {
+                        uninstall_scroll_hook();
                         crate::win32::app::quit(exit_code::ESC);
                     }
                     LRESULT(0)
@@ -861,24 +903,27 @@ impl Handler for LongCap {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(hwnd));
-                        // 稍后再抢一次最前（其它置顶窗口可能在激活时插到前面）
-                        let _ = SetTimer(Some(hwnd), TIMER_TOP, 120, None);
+                        // 不抢焦点：焦点必须留在目标窗口，用户的滚轮才能滚它
+                        // 周期性加固置顶（不激活窗口）
+                        let _ = SetTimer(Some(hwnd), TIMER_TOP, 500, None);
                     }
                     // 开发用：导出分层表面，便于离线核对合成结果
                     if let Ok(path) = std::env::var("SC_LONG_SHOT") {
                         let _ = crate::win32::gdi::save_png(&path, &self.surface, 6);
                     }
                     window::log("longcap 首次 paint 完成");
-                    window::flush_log();
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(Some(hwnd));
+                    LRESULT(0)
+                }
+                WM_APP_SCROLL => {
+                    // 用户滚动了滚轮：等目标窗口完成滚动后再抓一帧
+                    if self.cap_started {
+                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
+                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 120, None);
+                    }
                     LRESULT(0)
                 }
                 WM_TIMER => {
                     if wp.0 == TIMER_TOP {
-                        let _ = KillTimer(Some(hwnd), TIMER_TOP);
                         let _ = SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
@@ -890,11 +935,8 @@ impl Handler for LongCap {
                         );
                         return LRESULT(0);
                     }
-                    if wp.0 == TIMER_STEP {
-                        self.timer_func();
-                    } else if wp.0 == TIMER_STEP + 1 {
+                    if wp.0 == TIMER_STEP + 1 {
                         let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
-                        let _ = SetTimer(Some(hwnd), TIMER_STEP, 360, None);
                         self.cap_step();
                     }
                     LRESULT(0)
@@ -904,6 +946,7 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_CLOSE => {
+                    uninstall_scroll_hook();
                     crate::win32::app::quit(exit_code::CLOSE);
                     LRESULT(0)
                 }

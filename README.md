@@ -100,7 +100,7 @@ cargo build --release
 | 钉图窗口（滚轮缩放、拖动、继续标注） | ✅ | 缩放后仍可标注（修正原版缺陷） |
 | 保存文件 / 复制到剪贴板 | ✅ | `Ctrl+S` / `Ctrl+C` / 双击左键；可选压缩与缩放 |
 | 工具栏按钮顺序 / 显隐自定义 | ✅ | `--tool:"rect,arrow,\|,clipboard,save,close"` |
-| 长截图（滚动拼接） | ✅ | 滚轮驱动 + 160 行灰度 SSD 模板匹配（多线程） |
+| 长截图（滚动拼接） | ✅ | 手动滚动 + 160 行灰度 SSD 模板匹配（多线程）；框选后由你滚动目标窗口，程序自动抓帧拼接 |
 | 中英文界面 | ✅ | `--lang:zhcn` / `--lang:en` |
 | 退出码 0–10 | ✅ | 与集成文档完全一致 |
 
@@ -238,6 +238,7 @@ $ rust-anything analyze ScreenCapture-origin --lang c
 | `SC_RENDER_TEST=<目录>` | 在干净画布上单独渲染各类元素（`render.png` / `render_2x.png`），核对几何与颜色 |
 | `SC_LOG=<文件>` | 诊断日志（内存缓冲、退出时一次写盘，不干扰性能测量） |
 | `SC_EXIT_AFTER_MS=<ms>` | 遮罩显示后定时自动退出，便于采集内存/耗时 |
+| 图标已嵌入 exe（build.rs 合成 COFF 资源，无需 rc.exe）|
 | `SC_LONG_SHOT=<文件>` | 导出长截图分层窗口的绘制表面（RGBA），离线核对合成结果 |
 | `SC_AUTOPILOT=<目录>` | **真实鼠标**自动巡航：用 `SetCursorPos` 逐个悬停工具条按钮、再用 `SendInput` 拖动选区，产出 `A1_hover_end` / `A2_dragging` / `A3_released` 三张截图（复现悬停与拖动类问题） |
 | `SC_CAPTUREBLT=1` | 抓屏时带 `CAPTUREBLT`（注意：DWM 下仍抓不到分层窗口） |

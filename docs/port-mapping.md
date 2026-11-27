@@ -135,3 +135,19 @@
     彻底解法：**不建气泡窗口** —— 气泡状态（文本 + 屏幕矩形）存在全局，
     宿主窗口 paint 时把它画进同一块后缓冲，与工具条/放大镜一起一次 BitBlt 上屏；
     show/hide 返回受影响的屏幕矩形供宿主失效。这样从物理上不存在跨窗口中间帧。
+
+23. **长截图手动滚动 vs 原版自动滚动**：原版 `WinLong::timerFunc` 每 360ms 用
+    `SendInput(MOUSEEVENTF_WHEEL)` 自动滚；但那要求焦点在目标窗口上。
+    本实现的遮罩若 `SetForegroundWindow` 抢焦点，滚轮会发给遮罩自己 → 目标窗口不滚、
+    每次比对都"无变化"→ 误判触底。改成用户自己滚动：
+    窗口加 `WS_EX_NOACTIVATE` 不抢焦点，用 `WH_MOUSE_LL` 全局钩子监听滚轮
+    （只监听不拦截，`CallNextHookEx` 让滚轮继续传给目标窗口），
+    且只在光标位于抓取区内才触发抓帧。
+24. **分层窗口 alpha=0 区域鼠标穿透**：`WS_EX_LAYERED` + `UpdateLayeredWindow` 时，
+    alpha=0 的像素不接收鼠标消息。长截图选区内若设为全透明，用户点选区内的"开始"
+    会穿透到下层窗口，导致无法开始抓取。解决：待抓取阶段选区填 `alpha=1`
+    （视觉上仍透明，但可命中）；抓取开始后才设为 `alpha=0` 让滚轮落到目标窗口。
+    窗口初始也不能全透明，否则刚启动就收不到任何点击。
+25. **无 rc.exe 时给 exe 嵌图标**：`build.rs` 直接手工合成 COFF `.res`
+    （IMAGE_FILE_HEADER + `.rsrc` 节 + 三层资源目录树 RT_ICON/RT_GROUP_ICON），
+    再用 `cargo:rustc-link-arg` 交给 MSVC link.exe，完全不依赖外部工具。
