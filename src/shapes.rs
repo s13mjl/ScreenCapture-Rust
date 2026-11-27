@@ -1,0 +1,1112 @@
+//! 图形元素系统（对应 Shape/ 目录）
+//!
+//! 用单个 `Shape` 结构 + `Kind` 判别代替 C++ 的继承体系：
+//! 无虚表跳转、无堆分配碎片，撤销/重绘只是一次遍历。
+
+use crate::geom::{Rect, RectF};
+use crate::win32::gfx::{self, BlockMap, Font, Graphics, Path, Pen};
+use crate::win32::window::scale;
+
+// ---------------------------------------------------------------- 状态常量
+
+pub const ST_TEMP: i32 = 0;
+pub const ST_READY: i32 = 1;
+pub const ST_UNDO: i32 = 2;
+pub const ST_SIZING0: i32 = 3;
+pub const ST_SIZING1: i32 = 4;
+pub const ST_SIZING2: i32 = 5;
+pub const ST_SIZING3: i32 = 6;
+pub const ST_SIZING4: i32 = 7;
+pub const ST_SIZING5: i32 = 8;
+pub const ST_SIZING6: i32 = 9;
+pub const ST_SIZING7: i32 = 10;
+pub const ST_MOVING: i32 = 11;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Rect,
+    Ellipse,
+    Arrow,
+    Number,
+    Line,
+    Text,
+    MosaicRect,
+    MosaicLine,
+    EraserRect,
+    EraserLine,
+}
+
+impl Kind {
+    pub fn is_rect_family(self) -> bool {
+        matches!(
+            self,
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect
+        )
+    }
+    pub fn is_line_family(self) -> bool {
+        matches!(
+            self,
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine
+        )
+    }
+}
+
+/// 工具条当前的样式设置（原版从 toolSub 读取）
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    pub fill: bool,
+    pub color: u32,
+    pub stroke: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub transparent: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            fill: false,
+            color: 0xFFFF_0000,
+            stroke: 2.0,
+            bold: false,
+            italic: false,
+            transparent: false,
+        }
+    }
+}
+
+/// 鼠标事件对画布产生的额外动作
+#[derive(Default, Clone, Copy)]
+pub struct ActionResult {
+    /// 命中（消费该事件）
+    pub hit: bool,
+    /// 需要先把本元素从画板上擦掉（开始编辑已完成的元素）
+    pub remove_from_board: bool,
+    /// 请求设置窗口光标
+    pub cursor: Option<crate::win32::window::Cursor>,
+}
+
+// ---------------------------------------------------------------- 数字标号自增
+
+static mut NUMBER_VAL: i32 = 0;
+static mut NUMBER_DEFAULT_R: f32 = 18.0;
+
+pub fn number_reset_by(v: i32) {
+    unsafe {
+        NUMBER_VAL += v;
+    }
+}
+
+// ---------------------------------------------------------------- Shape
+
+pub struct Shape {
+    pub kind: Kind,
+    pub state: i32,
+    pub hover: i32,
+    pub draggers: Vec<Rect>,
+    pub dragger_size: i32,
+
+    // 样式
+    pub fill: bool,
+    pub color: u32,
+    pub stroke: f32,
+    pub bold: bool,
+    pub italic: bool,
+
+    // 矩形族
+    pub rect: RectF,
+    top_left: (f32, f32),
+    right_bottom: (f32, f32),
+    press: (f32, f32),
+
+    // 箭头
+    pub arrow: Vec<(f32, f32)>,
+    start_pos: (f32, f32),
+    end_pos: (f32, f32),
+
+    // 标号
+    pub center: (f32, f32),
+    pub radius: f32,
+    pub angle: f32,
+    pub value: i32,
+    size_pos: (f32, f32),
+    arrow_pos: (f32, f32),
+
+    // 线条族
+    pub pts: Vec<(f32, f32)>,
+    pub start_pts: Vec<(f32, f32)>,
+    pub straight: bool,
+
+    // 文本
+    pub text: String,
+    pub container: Rect,
+
+    // 马赛克
+    pub blocks: Option<Box<BlockMap>>,
+}
+
+impl Shape {
+    pub fn new(kind: Kind, style: Style) -> Shape {
+        let s = scale();
+        let dragger = (8.0 * s).round() as i32;
+        let mut sh = Shape {
+            kind,
+            state: ST_TEMP,
+            hover: -1,
+            draggers: Vec::new(),
+            dragger_size: dragger,
+            fill: style.fill,
+            color: style.color,
+            stroke: style.stroke,
+            bold: style.bold,
+            italic: style.italic,
+            rect: RectF::ZERO,
+            top_left: (0.0, 0.0),
+            right_bottom: (0.0, 0.0),
+            press: (0.0, 0.0),
+            arrow: Vec::new(),
+            start_pos: (0.0, 0.0),
+            end_pos: (0.0, 0.0),
+            center: (0.0, 0.0),
+            radius: 18.0 * s,
+            angle: 270.0,
+            value: 0,
+            size_pos: (0.0, 0.0),
+            arrow_pos: (0.0, 0.0),
+            pts: Vec::new(),
+            start_pts: Vec::new(),
+            straight: false,
+            text: String::new(),
+            container: Rect::ZERO,
+            blocks: None,
+        };
+        match kind {
+            Kind::Number => unsafe {
+                NUMBER_VAL += 1;
+                sh.value = NUMBER_VAL;
+                sh.radius = NUMBER_DEFAULT_R * s;
+            },
+            Kind::Arrow => {}
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => sh.prepare_draggers(2),
+            Kind::Text => {}
+            _ => sh.prepare_draggers(8),
+        }
+        sh
+    }
+
+    fn prepare_draggers(&mut self, size: usize) {
+        if self.draggers.len() != size {
+            self.draggers = vec![Rect::ZERO; size];
+        }
+    }
+
+    pub fn is_empty_rect(&self) -> bool {
+        self.rect.is_empty()
+    }
+
+    // ------------------------------------------------------------ 绘制
+
+    pub fn paint(&self, g: &Graphics) {
+        match self.kind {
+            Kind::Rect | Kind::EraserRect | Kind::MosaicRect => self.paint_rect_family(g),
+            Kind::Ellipse => self.paint_ellipse(g),
+            Kind::Arrow => self.paint_arrow(g),
+            Kind::Number => self.paint_number(g),
+            Kind::Line | Kind::EraserLine => self.paint_line(g),
+            Kind::MosaicLine => self.paint_mosaic_line(g),
+            Kind::Text => self.paint_text(g),
+        }
+    }
+
+    fn paint_rect_family(&self, g: &Graphics) {
+        match self.kind {
+            Kind::Rect => {
+                if self.fill {
+                    g.fill_rectf(self.color, &self.rect);
+                } else {
+                    let pen = Pen::new(self.color, self.stroke);
+                    g.draw_rect(&pen, &self.rect);
+                }
+            }
+            Kind::EraserRect => {
+                if self.rect.is_empty() {
+                    return;
+                }
+                if self.state == ST_READY {
+                    g.set_source_copy(true);
+                    g.fill_rectf(0x0000_0000, &self.rect);
+                    g.set_source_copy(false);
+                } else {
+                    g.fill_rectf(gfx::argb(120, 220, 80, 0), &self.rect);
+                }
+            }
+            Kind::MosaicRect => {
+                if self.rect.is_empty() {
+                    return;
+                }
+                if let Some(b) = &self.blocks {
+                    g.fill_blocks(b, &self.rect.to_aligned_rect());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_ellipse(&self, g: &Graphics) {
+        if self.fill {
+            g.fill_ellipse(self.color, &self.rect);
+        } else {
+            let pen = Pen::new(self.color, self.stroke);
+            g.draw_ellipse(&pen, &self.rect);
+        }
+    }
+
+    fn paint_arrow(&self, g: &Graphics) {
+        if self.arrow.len() < 3 {
+            return;
+        }
+        let p = Path::new();
+        p.add_polygon(&self.arrow);
+        if self.fill {
+            g.fill_path(self.color, &p);
+        } else {
+            let pen = Pen::new(self.color, 1.0 * scale());
+            g.draw_path(&pen, &p);
+        }
+    }
+
+    fn number_path(&self) -> Path {
+        // 解析几何直接算角度，避开 GDI+ 矩阵乘法顺序的歧义：
+        //   * 圆环缺口 + 指针的朝向 = Qt 角度 `angle`（0=3点，逆时针）
+        //   * GDI+ 角度 β 顺时针为正，因此 β = -angle
+        let r = self.radius;
+        let (cx, cy) = self.center;
+        let a = self.angle;
+        let beta_start = -(a + 12.0);
+        let beta_end = beta_start - 338.0;
+        let p = Path::new();
+        let arc_rect = RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r);
+        p.arc(&arc_rect, beta_start, -338.0);
+
+        let tip_r = r + r / 3.0;
+        let b = (-a).to_radians();
+        let tip = (cx + tip_r * b.cos(), cy + tip_r * b.sin());
+        let e = beta_end.to_radians();
+        let arc_end = (cx + r * e.cos(), cy + r * e.sin());
+        let s = beta_start.to_radians();
+        let arc_start = (cx + r * s.cos(), cy + r * s.sin());
+
+        p.add_line(arc_end.0, arc_end.1, tip.0, tip.1);
+        p.add_line(tip.0, tip.1, arc_start.0, arc_start.1);
+        p
+    }
+
+    fn paint_number(&self, g: &Graphics) {
+        let p = self.number_path();
+        if self.fill {
+            g.fill_path(self.color, &p);
+        } else {
+            let pen = Pen::new(self.color, 1.0 * scale());
+            g.draw_path(&pen, &p);
+        }
+        let r = self.radius;
+        let font = gfx::text_font(r, false, false);
+        let tc = if self.fill { 0xFFFF_FFFF } else { self.color };
+        let rect = RectF::new(
+            self.center.0 - r,
+            self.center.1 - r,
+            2.0 * r,
+            2.0 * r,
+        );
+        g.draw_text(
+            &self.value.to_string(),
+            &font,
+            tc,
+            &rect,
+            1,
+            1,
+            true,
+        );
+    }
+
+    fn line_path(&self) -> Path {
+        let p = Path::new();
+        p.add_polyline(&self.pts);
+        if self.state == ST_SIZING0 && !self.start_pts.is_empty() {
+            let mut all = self.start_pts.clone();
+            all.extend_from_slice(&self.pts);
+            let p2 = Path::new();
+            p2.add_polyline(&all);
+            return p2;
+        }
+        p
+    }
+
+    fn paint_line(&self, g: &Graphics) {
+        if self.pts.is_empty() {
+            return;
+        }
+        let p = self.line_path();
+        if self.kind == Kind::EraserLine {
+            if self.state == ST_READY {
+                let wide = p.widened(self.stroke);
+                g.set_source_copy(true);
+                g.fill_path(0x0000_0000, &wide);
+                g.set_source_copy(false);
+            } else {
+                let wide = p.widened(self.stroke);
+                g.fill_path(gfx::argb(120, 220, 80, 0), &wide);
+            }
+            return;
+        }
+        let pen = Pen::new(self.color, self.stroke).round();
+        g.draw_path(&pen, &p);
+    }
+
+    fn paint_mosaic_line(&self, g: &Graphics) {
+        if self.pts.is_empty() {
+            return;
+        }
+        let Some(blocks) = &self.blocks else {
+            return;
+        };
+        let p = self.line_path();
+        let wide = p.widened(self.stroke);
+        let b = wide.bounds();
+        let area = Rect::new(
+            b.x.floor() as i32,
+            b.y.floor() as i32,
+            b.w.ceil() as i32 + 1,
+            b.h.ceil() as i32 + 1,
+        );
+        g.set_clip_path(&wide);
+        g.fill_blocks(blocks, &area);
+        g.reset_clip();
+    }
+
+    fn paint_text(&self, g: &Graphics) {
+        if self.state != ST_READY {
+            return;
+        }
+        let font = gfx::text_font(self.stroke, self.bold, self.italic);
+        let r = RectF::new(
+            (self.container.x + 7) as f32,
+            (self.container.y - 1) as f32,
+            (self.container.w - 7).max(1) as f32,
+            (self.container.h + 1) as f32,
+        );
+        g.draw_text(&self.text, &font, self.color, &r, 0, 1, true);
+    }
+
+    pub fn paint_dragger(&self, g: &Graphics) {
+        match self.kind {
+            Kind::Text => {
+                if self.state != ST_READY {
+                    return;
+                }
+                let pen = Pen::new(self.color, 1.0 * scale()).dashed(&[3.0, 3.0]);
+                let r = RectF::new(
+                    (self.container.x + 1) as f32,
+                    (self.container.y + 1) as f32,
+                    (self.container.w - 3).max(1) as f32,
+                    (self.container.h - 3).max(1) as f32,
+                );
+                g.draw_rect(&pen, &r);
+            }
+            Kind::MosaicRect | Kind::EraserRect => {
+                if self.state != ST_READY {
+                    return;
+                }
+                self.paint_boxes(g);
+                let pen = Pen::new(0xFF00_0000, 1.0 * scale()).dashed(&[3.0, 3.0]);
+                g.draw_rect(&pen, &self.rect);
+            }
+            _ => {
+                if self.state != ST_READY {
+                    return;
+                }
+                self.paint_boxes(g);
+            }
+        }
+    }
+
+    fn paint_boxes(&self, g: &Graphics) {
+        let pen = Pen::new(0xFF00_0000, 1.0 * scale());
+        for d in &self.draggers {
+            g.draw_rect_i(&pen, d);
+        }
+    }
+
+    // ------------------------------------------------------------ 鼠标
+
+    pub fn mouse_move(&mut self, x: f32, y: f32, gcursor: bool) -> ActionResult {
+        let mut out = ActionResult::default();
+        match self.kind {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+                if self.state != ST_READY {
+                    return out;
+                }
+                self.hover = -1;
+                for i in 0..self.draggers.len() {
+                    if self.draggers[i].contains_pt(x, y) {
+                        self.hover = i as i32;
+                        break;
+                    }
+                }
+                if self.hover == -1 {
+                    self.mouse_on_shape(x, y);
+                } else if gcursor {
+                    out.cursor = Some(drag_cursor(self.hover));
+                }
+                if self.hover > -1 {
+                    out.hit = true;
+                }
+            }
+            Kind::Arrow => {
+                if self.state != ST_READY {
+                    return out;
+                }
+                self.hover = -1;
+                if self.draggers.len() >= 2 {
+                    if self.draggers[0].contains_pt(x, y) {
+                        self.hover = 0;
+                    } else if self.draggers[1].contains_pt(x, y) {
+                        self.hover = 1;
+                    } else if point_in_polygon(x, y, &self.arrow) {
+                        self.hover = 8;
+                    }
+                }
+                if self.hover > -1 {
+                    out.hit = true;
+                    out.cursor = Some(crate::win32::window::Cursor::SizeAll);
+                }
+            }
+            Kind::Number => {
+                if self.state != ST_READY {
+                    return out;
+                }
+                self.hover = -1;
+                if self.draggers.len() >= 3 {
+                    if self.draggers[0].contains_pt(x, y) {
+                        self.hover = 8;
+                    } else if self.draggers[1].contains_pt(x, y) {
+                        self.hover = 0;
+                    } else if self.draggers[2].contains_pt(x, y) {
+                        self.hover = 1;
+                    }
+                }
+                if self.hover > -1 {
+                    out.hit = true;
+                    out.cursor = Some(crate::win32::window::Cursor::SizeAll);
+                }
+            }
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                if self.state != ST_READY {
+                    return out;
+                }
+                self.hover = -1;
+                if self.draggers.len() >= 2 {
+                    if self.draggers[0].contains_pt(x, y) {
+                        self.hover = 0;
+                    } else if self.draggers[1].contains_pt(x, y) {
+                        self.hover = 1;
+                    } else if dist_to_polyline(x, y, &self.pts) <= self.stroke / 2.0 {
+                        self.hover = 8;
+                    }
+                }
+                if self.hover > -1 {
+                    out.hit = true;
+                    out.cursor = Some(crate::win32::window::Cursor::SizeAll);
+                }
+            }
+            Kind::Text => {
+                if self.state != ST_READY {
+                    return out;
+                }
+                if self.container.contains(crate::geom::Point::new(x as i32, y as i32)) {
+                    self.hover = 8;
+                    out.hit = true;
+                    out.cursor = Some(crate::win32::window::Cursor::IBeam);
+                } else {
+                    self.hover = -1;
+                }
+            }
+        }
+        out
+    }
+
+    fn mouse_on_shape(&mut self, x: f32, y: f32) {
+        let half = self.stroke / 2.0;
+        match self.kind {
+            Kind::Ellipse => {
+                let outer = self.rect.adjusted(-half, -half, half, half);
+                let (cx, cy) = outer.center();
+                let span_x = x - cx;
+                let span_y = y - cy;
+                let nx = span_x / (outer.w / 2.0).max(0.0001);
+                let ny = span_y / (outer.h / 2.0).max(0.0001);
+                if nx * nx + ny * ny <= 1.0 {
+                    let inner = self.rect.adjusted(half, half, -half, -half);
+                    let (ix, iy) = inner.center();
+                    let sx = x - ix;
+                    let sy = y - iy;
+                    let mx = sx / (inner.w / 2.0).max(0.0001);
+                    let my = sy / (inner.h / 2.0).max(0.0001);
+                    if mx * mx + my * my > 1.0 {
+                        self.hover = 8;
+                    }
+                }
+            }
+            _ => {
+                let outer = self.rect.adjusted(-half, -half, half, half);
+                let inner = self.rect.adjusted(half, half, -half, -half);
+                if outer.contains(x, y) && !inner.contains(x, y) {
+                    self.hover = 8;
+                }
+            }
+        }
+    }
+
+    pub fn mouse_press(&mut self, x: f32, y: f32, shift: bool) -> ActionResult {
+        let mut out = ActionResult::default();
+        match self.kind {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+                if self.state == ST_TEMP {
+                    self.state = ST_SIZING0 + 4;
+                    self.press = (x, y);
+                    self.top_left = (x, y);
+                    self.right_bottom = (x, y);
+                    out.hit = true;
+                    return out;
+                }
+                if self.hover >= 0 {
+                    if self.state == ST_READY {
+                        out.remove_from_board = true;
+                    }
+                    self.state = ST_SIZING0 + self.hover;
+                    self.press = (x, y);
+                    self.top_left = (self.rect.x, self.rect.y);
+                    self.right_bottom = (self.rect.right(), self.rect.bottom());
+                    out.hit = true;
+                }
+            }
+            Kind::Arrow => {
+                if self.state == ST_TEMP {
+                    self.start_pos = (x, y);
+                    self.state = ST_SIZING0 + 1;
+                    out.hit = true;
+                    return out;
+                }
+                if self.hover >= 0 {
+                    if self.state == ST_READY {
+                        out.remove_from_board = true;
+                    }
+                    self.press = (x, y);
+                    self.state = ST_SIZING0 + self.hover;
+                    out.hit = true;
+                }
+            }
+            Kind::Number => {
+                if self.state == ST_TEMP {
+                    self.center = (x, y);
+                    self.press = (x, y);
+                    self.state = ST_MOVING;
+                    self.reset_number_shape();
+                    out.hit = true;
+                    return out;
+                }
+                if self.hover >= 0 {
+                    if self.state == ST_READY {
+                        out.remove_from_board = true;
+                    }
+                    self.press = (x, y);
+                    self.state = ST_SIZING0 + self.hover;
+                    out.hit = true;
+                }
+            }
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                if self.state == ST_TEMP {
+                    self.press = (x, y);
+                    self.straight = shift;
+                    self.state = ST_SIZING0 + 1;
+                    self.pts.clear();
+                    self.pts.push((x, y));
+                    out.hit = true;
+                    return out;
+                }
+                if self.hover >= 0 {
+                    if self.state == ST_READY {
+                        out.remove_from_board = true;
+                    }
+                    self.press = (x, y);
+                    self.state = ST_SIZING0 + self.hover;
+                    if self.hover == 0 {
+                        self.start_pts.clear();
+                        self.start_pts.push((x, y));
+                    }
+                    out.hit = true;
+                }
+            }
+            Kind::Text => {
+                // 文本命中/编辑由画布与遮罩层单独处理
+                out.hit = false;
+            }
+        }
+        out
+    }
+
+    pub fn mouse_drag(&mut self, x: f32, y: f32, shift: bool) {
+        match self.kind {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+                if self.state == ST_READY {
+                    return;
+                }
+                match self.state {
+                    ST_SIZING0 => self.rect.set_coords(x, y, self.right_bottom.0, self.right_bottom.1),
+                    ST_SIZING1 => {
+                        self.rect.set_coords(self.top_left.0, y, self.right_bottom.0, self.right_bottom.1)
+                    }
+                    ST_SIZING2 => {
+                        self.rect.set_coords(self.top_left.0, y, x, self.right_bottom.1)
+                    }
+                    ST_SIZING3 => self.rect.set_coords(self.top_left.0, self.top_left.1, x, self.right_bottom.1),
+                    ST_SIZING4 => self.rect.set_coords(self.top_left.0, self.top_left.1, x, y),
+                    ST_SIZING5 => {
+                        self.rect.set_coords(self.top_left.0, self.top_left.1, self.right_bottom.0, y)
+                    }
+                    ST_SIZING6 => self.rect.set_coords(x, self.top_left.1, self.right_bottom.0, y),
+                    ST_SIZING7 => {
+                        self.rect.set_coords(x, self.top_left.1, self.right_bottom.0, self.right_bottom.1)
+                    }
+                    ST_MOVING => {
+                        let (dx, dy) = (x - self.press.0, y - self.press.1);
+                        self.rect = self.rect.translated(dx, dy);
+                        self.press = (x, y);
+                    }
+                    _ => {}
+                }
+                if shift {
+                    if self.rect.w > self.rect.h {
+                        self.rect.h = self.rect.w;
+                    } else {
+                        self.rect.w = self.rect.h;
+                    }
+                }
+            }
+            Kind::Arrow => {
+                if self.state == ST_READY {
+                    return;
+                }
+                match self.state {
+                    ST_SIZING0 => {
+                        self.start_pos = (x, y);
+                        self.reset_arrow();
+                    }
+                    ST_SIZING1 => {
+                        self.end_pos = (x, y);
+                        self.reset_arrow();
+                    }
+                    ST_MOVING => {
+                        let (dx, dy) = (x - self.press.0, y - self.press.1);
+                        for p in self.arrow.iter_mut() {
+                            p.0 += dx;
+                            p.1 += dy;
+                        }
+                        if self.arrow.len() > 3 {
+                            self.start_pos = self.arrow[0];
+                            self.end_pos = self.arrow[3];
+                        }
+                        self.press = (x, y);
+                    }
+                    _ => {}
+                }
+            }
+            Kind::Number => {
+                if self.state == ST_READY {
+                    return;
+                }
+                match self.state {
+                    ST_SIZING0 => {
+                        let (dx, dy) = (x - self.center.0, y - self.center.1);
+                        let r = (dx * dx + dy * dy).sqrt();
+                        self.radius = r;
+                        unsafe {
+                            NUMBER_DEFAULT_R = r / scale();
+                        }
+                        self.reset_number_shape();
+                    }
+                    ST_SIZING1 => {
+                        let dx = x - self.center.0;
+                        let dy = y - self.center.1;
+                        // QLineF::angle()：逆时针，0 度在 +x
+                        let mut a = (-dy).atan2(dx).to_degrees();
+                        if a < 0.0 {
+                            a += 360.0;
+                        }
+                        self.angle = a;
+                        self.reset_number_shape();
+                    }
+                    ST_MOVING => {
+                        let (dx, dy) = (x - self.press.0, y - self.press.1);
+                        self.center.0 += dx;
+                        self.center.1 += dy;
+                        self.size_pos.0 += dx;
+                        self.size_pos.1 += dy;
+                        self.arrow_pos.0 += dx;
+                        self.arrow_pos.1 += dy;
+                        self.press = (x, y);
+                    }
+                    _ => {}
+                }
+            }
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                if self.state == ST_READY {
+                    return;
+                }
+                if self.straight {
+                    match self.state {
+                        ST_SIZING0 => {
+                            if let Some(p) = self.pts.first_mut() {
+                                p.0 = x;
+                                p.1 = y;
+                            }
+                        }
+                        ST_SIZING1 => {
+                            if self.pts.len() < 2 {
+                                self.pts.push((x, y));
+                            } else {
+                                self.pts[1] = (x, y);
+                            }
+                        }
+                        ST_MOVING => {
+                            let (dx, dy) = (x - self.press.0, y - self.press.1);
+                            for p in self.pts.iter_mut() {
+                                p.0 += dx;
+                                p.1 += dy;
+                            }
+                            self.press = (x, y);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match self.state {
+                        ST_SIZING0 => self.start_pts.push((x, y)),
+                        ST_SIZING1 => self.pts.push((x, y)),
+                        ST_MOVING => {
+                            let (dx, dy) = (x - self.press.0, y - self.press.1);
+                            for p in self.pts.iter_mut() {
+                                p.0 += dx;
+                                p.1 += dy;
+                            }
+                            self.press = (x, y);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Kind::Text => {}
+        }
+    }
+
+    /// 返回 true 表示元素有效，需要提交到画板
+    pub fn mouse_release(&mut self) -> bool {
+        match self.kind {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+                if self.rect.is_empty() {
+                    return false;
+                }
+                if self.state >= ST_SIZING0 {
+                    self.reset_dragger();
+                    self.state = ST_READY;
+                    return true;
+                }
+                false
+            }
+            Kind::Arrow => {
+                if self.arrow.is_empty() {
+                    return false;
+                }
+                if self.state >= ST_SIZING0 {
+                    self.reset_arrow_dragger();
+                    self.state = ST_READY;
+                    return true;
+                }
+                false
+            }
+            Kind::Number => {
+                if self.arrow.is_empty() && self.radius <= 0.0 {
+                    return false;
+                }
+                if self.state >= ST_SIZING0 {
+                    self.reset_number_draggers();
+                    self.state = ST_READY;
+                    return true;
+                }
+                false
+            }
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                if self.state < ST_SIZING0 {
+                    return false;
+                }
+                if self.pts.is_empty() {
+                    return false;
+                }
+                if self.state == ST_SIZING0 {
+                    // 反向拼接：起点手柄被拖动
+                    let mut combined: Vec<(f32, f32)> = self.start_pts.clone();
+                    combined.reverse();
+                    combined.extend_from_slice(&self.pts);
+                    self.pts = combined;
+                    self.start_pts.clear();
+                }
+                self.reset_line_dragger();
+                self.state = ST_READY;
+                true
+            }
+            Kind::Text => true,
+        }
+    }
+
+    // ------------------------------------------------------------ 尺寸/控制点
+
+    fn reset_dragger(&mut self) {
+        self.prepare_draggers(8);
+        let (x, y, w, h) = (self.rect.x, self.rect.y, self.rect.w, self.rect.h);
+        let half = self.dragger_size / 2;
+        let ds = self.dragger_size;
+        let set = |i: usize, px: i32, py: i32, d: &mut Vec<Rect>| {
+            d[i] = Rect::new(px - half, py - half, ds, ds);
+        };
+        set(0, x as i32, y as i32, &mut self.draggers);
+        set(1, x as i32 + w as i32 / 2, y as i32, &mut self.draggers);
+        set(2, (x + w) as i32, y as i32, &mut self.draggers);
+        set(3, (x + w) as i32, y as i32 + h as i32 / 2, &mut self.draggers);
+        set(4, (x + w) as i32, (y + h) as i32, &mut self.draggers);
+        set(5, x as i32 + w as i32 / 2, (y + h) as i32, &mut self.draggers);
+        set(6, x as i32, (y + h) as i32, &mut self.draggers);
+        set(7, x as i32, y as i32 + h as i32 / 2, &mut self.draggers);
+    }
+
+    fn reset_arrow(&mut self) {
+        let (sx, sy) = self.start_pos;
+        let (ex, ey) = self.end_pos;
+        let dx = ex - sx;
+        let dy = ey - sy;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 0.01 {
+            self.arrow.clear();
+            return;
+        }
+        let arrow_size = self.stroke;
+        let ax = dx / len;
+        let ay = dy / len;
+        let nx = -ay;
+        let ny = ax;
+        let v1 = arrow_size / 4.0;
+        let v2 = arrow_size / 3.0 * 2.0;
+        let raw = [
+            (0.0, 0.0),
+            (len - arrow_size, -v1),
+            (len - arrow_size - v1, -v2),
+            (len, 0.0),
+            (len - arrow_size - v1, v2),
+            (len - arrow_size, v1),
+            (0.0, 0.0),
+        ];
+        self.arrow = raw
+            .iter()
+            .map(|(px, py)| {
+                (
+                    sx + ax * px + nx * py,
+                    sy + ay * px + ny * py,
+                )
+            })
+            .collect();
+    }
+
+    fn reset_arrow_dragger(&mut self) {
+        self.prepare_draggers(2);
+        if self.arrow.len() >= 4 {
+            let half = self.dragger_size / 2;
+            let ds = self.dragger_size;
+            let p0 = self.arrow[0];
+            let p3 = self.arrow[3];
+            self.draggers[0] = Rect::new(p0.0 as i32 - half, p0.1 as i32 - half, ds, ds);
+            self.draggers[1] = Rect::new(p3.0 as i32 - half, p3.1 as i32 - half, ds, ds);
+        }
+    }
+
+    fn reset_number_shape(&mut self) {
+        let r = self.radius;
+        self.size_pos = (
+            self.center.0 - r * self.angle.to_radians().cos(),
+            self.center.1 + r * self.angle.to_radians().sin(),
+        );
+        let ar = r + r / 3.0;
+        self.arrow_pos = (
+            self.center.0 + ar * self.angle.to_radians().cos(),
+            self.center.1 - ar * self.angle.to_radians().sin(),
+        );
+        // 用于判断"是否已绘制"
+        if self.arrow.is_empty() {
+            self.arrow.push((0.0, 0.0));
+        }
+    }
+
+    fn reset_number_draggers(&mut self) {
+        self.prepare_draggers(3);
+        let half = self.dragger_size / 2;
+        let ds = self.dragger_size;
+        self.draggers[0] = Rect::new(
+            self.center.0 as i32 - half,
+            self.center.1 as i32 - half,
+            ds,
+            ds,
+        );
+        self.draggers[1] = Rect::new(
+            self.size_pos.0 as i32 - half,
+            self.size_pos.1 as i32 - half,
+            ds,
+            ds,
+        );
+        self.draggers[2] = Rect::new(
+            self.arrow_pos.0 as i32 - half,
+            self.arrow_pos.1 as i32 - half,
+            ds,
+            ds,
+        );
+    }
+
+    fn reset_line_dragger(&mut self) {
+        self.prepare_draggers(2);
+        if self.pts.is_empty() {
+            return;
+        }
+        let half = self.dragger_size / 2;
+        let ds = self.dragger_size;
+        let a = self.pts[0];
+        let b = *self.pts.last().unwrap();
+        self.draggers[0] = Rect::new(a.0 as i32 - half, a.1 as i32 - half, ds, ds);
+        self.draggers[1] = Rect::new(b.0 as i32 - half, b.1 as i32 - half, ds, ds);
+    }
+
+    /// 屏幕坐标包围盒（用于局部刷新）
+    pub fn bounds(&self) -> Rect {
+        match self.kind {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+                self.rect.to_aligned_rect().adjusted(
+                    -self.stroke as i32 - 2,
+                    -self.stroke as i32 - 2,
+                    self.stroke as i32 + 2,
+                    self.stroke as i32 + 2,
+                )
+            }
+            Kind::Arrow => {
+                let mut r = Rect::ZERO;
+                for p in &self.arrow {
+                    r = r.union(&Rect::new(p.0 as i32, p.1 as i32, 1, 1));
+                }
+                r.adjusted(-4, -4, 4, 4)
+            }
+            Kind::Number => {
+                let rad = self.radius + self.radius / 3.0 + 4.0;
+                Rect::new(
+                    (self.center.0 - rad) as i32,
+                    (self.center.1 - rad) as i32,
+                    (rad * 2.0) as i32,
+                    (rad * 2.0) as i32,
+                )
+            }
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                let mut r = Rect::ZERO;
+                for p in &self.pts {
+                    r = r.union(&Rect::new(p.0 as i32, p.1 as i32, 1, 1));
+                }
+                // 拖动起点手柄时还要算上反向追加的那段
+                for p in &self.start_pts {
+                    r = r.union(&Rect::new(p.0 as i32, p.1 as i32, 1, 1));
+                }
+                let pad = self.stroke as i32 + 4;
+                r.adjusted(-pad, -pad, pad, pad)
+            }
+            Kind::Text => self.container.adjusted(-4, -4, 4, 4),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 几何工具
+
+fn drag_cursor(hover: i32) -> crate::win32::window::Cursor {
+    use crate::win32::window::Cursor;
+    match hover {
+        0 | 4 => Cursor::SizeFDiag,
+        2 | 6 => Cursor::SizeBDiag,
+        1 | 5 => Cursor::SizeVer,
+        3 | 7 => Cursor::SizeHor,
+        _ => Cursor::SizeAll,
+    }
+}
+
+fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_to_polyline(x: f32, y: f32, pts: &[(f32, f32)]) -> f32 {
+    if pts.is_empty() {
+        return f32::MAX;
+    }
+    if pts.len() == 1 {
+        let dx = x - pts[0].0;
+        let dy = y - pts[0].1;
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let mut best = f32::MAX;
+    for i in 0..pts.len() - 1 {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[i + 1];
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((x - x1) * dx + (y - y1) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = x1 + t * dx;
+        let py = y1 + t * dy;
+        let d = ((x - px) * (x - px) + (y - py) * (y - py)).sqrt();
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+impl Rect {
+    #[inline]
+    pub fn contains_pt(&self, x: f32, y: f32) -> bool {
+        x >= self.x as f32
+            && x <= self.right() as f32
+            && y >= self.y as f32
+            && y <= self.bottom() as f32
+    }
+}
+
+/// 文本元素的字体
+pub fn text_shape_font(shape: &Shape) -> Font {
+    gfx::text_font(shape.stroke, shape.bold, shape.italic)
+}

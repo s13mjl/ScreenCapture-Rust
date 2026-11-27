@@ -1,0 +1,848 @@
+//! 钉图窗口（对应 Win/WinPin.cpp + WinPinBtns.cpp）
+//!
+//! 与原版差异（有意修正）：
+//! * 工具条绘制在钉图窗口下方的一条白带里（不额外创建窗口），
+//!   因此拖动/缩放钉图时工具条自动跟随，无跨窗口同步开销。
+//! * 缩放后仍可正常绘制标注（原版存在缩放后无法绘制的缺陷），
+//!   通过 GDI+ 世界变换让标注与图像保持同一坐标系。
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::exit_code;
+use crate::canvas::{Canvas, CanvasAction};
+use crate::geom::{Point, Rect};
+use crate::shapes::{Kind, Style};
+use crate::textedit::{self, TextEditor};
+use crate::ui::{self, HoverKind, MainBar, SubBar, Tooltip};
+use crate::util;
+use crate::win32::gdi::Bitmap;
+use crate::win32::gfx::{self, Graphics, Pen};
+use crate::win32::window::{self, scale, Cursor, Handler, Window};
+
+const ST_START: i32 = 0;
+const ST_TOOL: i32 = 2;
+
+pub struct Pin {
+    hwnd: HWND,
+    canvas: Canvas,
+    state: i32,
+    scale_num: f32,
+    init_w: i32,
+    init_h: i32,
+    press: Point,
+    bar: Option<MainBar>,
+    sub: Option<SubBar>,
+    btns_hover: i32,
+    btns_visible: bool,
+    dragging: bool,
+    moving: bool,
+    editor: Option<TextEditor>,
+    editor_shape: Option<usize>,
+    cursor: Cursor,
+}
+
+pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
+    let w = img.w;
+    let h = img.h;
+    let pin = Pin {
+        hwnd: HWND::default(),
+        canvas: Canvas::new(img),
+        state: ST_START,
+        scale_num: 1.0,
+        init_w: w,
+        init_h: h,
+        press: Point::new(0, 0),
+        bar: None,
+        sub: None,
+        btns_hover: -1,
+        btns_visible: false,
+        dragging: false,
+        moving: false,
+        editor: None,
+        editor_shape: None,
+        cursor: Cursor::SizeAll,
+    };
+    let hwnd = Window::create(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_POPUP,
+        RECT {
+            left: pos.x,
+            top: pos.y,
+            right: pos.x + w,
+            bottom: pos.y + h,
+        },
+        None,
+        Box::new(pin),
+        windows::core::w!("ScreenCapturePin"),
+    );
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        // 与原版一致：扩展 1px 边框，让系统画出细边和阴影
+        let margins = windows::Win32::UI::Controls::MARGINS {
+            cxLeftWidth: 1,
+            cxRightWidth: 1,
+            cyTopHeight: 1,
+            cyBottomHeight: 1,
+        };
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let policy: i32 = 2; // DWMNCRP_ENABLED
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as *const core::ffi::c_void,
+            4,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            pos.x,
+            pos.y,
+            w,
+            h,
+            SWP_SHOWWINDOW,
+        );
+        let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
+    }
+    Some(hwnd)
+}
+
+/// 从遮罩窗口钉住选区
+pub fn pin_from_overlay(ov: &mut crate::overlay::Overlay) {
+    let img = ov.canvas.target_image(&ov.mask);
+    let pos = Point::new(ov.mask.x + ov.ox, ov.mask.y + ov.oy);
+    if create(pos, img).is_some() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(ov.hwnd),
+                WM_APP_OVERLAY_DESTROY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub const WM_APP_OVERLAY_DESTROY: u32 = 0x8000 + 0x31;
+
+impl Pin {
+    fn img_w(&self) -> i32 {
+        (self.init_w as f32 * self.scale_num) as i32
+    }
+
+    fn img_h(&self) -> i32 {
+        (self.init_h as f32 * self.scale_num) as i32
+    }
+
+    fn total_h(&self) -> i32 {
+        let s = scale();
+        let mut h = self.img_h();
+        if let Some(bar) = self.bar.as_ref() {
+            h += (4.0 * s) as i32 + bar.h;
+            if let Some(sub) = self.sub.as_ref() {
+                h += (2.0 * s) as i32 + sub.h;
+            }
+        }
+        h
+    }
+
+    fn resize_window(&mut self) {
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut rc);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                rc.left,
+                rc.top,
+                self.img_w().max(1),
+                self.total_h().max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn client_origin(&self) -> (i32, i32) {
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut rc);
+            (rc.left, rc.top)
+        }
+    }
+
+    fn style_for(&self, kind: Kind) -> Style {
+        let s = scale();
+        let mut st = Style {
+            fill: false,
+            color: gfx::rgb(255, 0, 0),
+            stroke: 2.0 * s,
+            bold: false,
+            italic: false,
+            transparent: false,
+        };
+        if let Some(sub) = self.sub.as_ref() {
+            st.stroke = sub.stroke();
+            st.bold = sub.check_state("bold");
+            st.italic = sub.check_state("italic");
+            st.transparent = sub.check_state("lineTransparent");
+            if sub.color.is_some() {
+                st.color = sub.color();
+            }
+            st.fill = match kind {
+                Kind::Rect => sub.check_state("rectFill"),
+                Kind::Ellipse => sub.check_state("ellipseFill"),
+                Kind::Arrow => sub.check_state("arrowFill"),
+                Kind::Number => sub.check_state("numberFill"),
+                Kind::MosaicRect | Kind::MosaicLine => true,
+                _ => false,
+            };
+            if kind == Kind::Line && st.transparent {
+                let (r, g, b) = gfx::rgb_of(st.color);
+                st.color = gfx::argb(128, r, g, b);
+            }
+        }
+        st
+    }
+
+    fn current_new_kind(&self) -> Option<Kind> {
+        match self.state {
+            3 => Some(Kind::Rect),
+            4 => Some(Kind::Ellipse),
+            5 => Some(Kind::Arrow),
+            6 => Some(Kind::Number),
+            7 => Some(Kind::Line),
+            8 => Some(Kind::Text),
+            9 | 10 => self.sub.as_ref().map(|s| s.new_kind()),
+            _ => None,
+        }
+    }
+
+    fn target_image(&self) -> Bitmap {
+        self.canvas
+            .target_image(&Rect::new(0, 0, self.init_w, self.init_h))
+    }
+
+    fn save_clipboard(&mut self) {
+        let img = self.target_image();
+        util::img_to_clipboard(&img);
+        crate::win32::app::quit(exit_code::CLIPBOARD);
+    }
+
+    fn save_file(&mut self) {
+        let img = self.target_image();
+        if util::save_to_file(&img) {
+            crate::win32::app::quit(exit_code::SAVE_FILE);
+        }
+    }
+
+    fn reset_tool(&mut self) {
+        if self.bar.is_some() {
+            self.bar = None;
+            self.sub = None;
+            self.cursor = Cursor::SizeAll;
+            self.state = ST_START;
+            self.resize_window();
+        } else {
+            if self.scale_num != 1.0 {
+                self.scale_num = 1.0;
+            }
+            let s = scale();
+            let mut b = MainBar::new(false);
+            b.x = 0;
+            b.y = self.img_h() + (4.0 * s) as i32;
+            b.set_enabled("pin", false);
+            b.set_enabled("undo", false);
+            b.set_enabled("redo", false);
+            self.bar = Some(b);
+            self.resize_window();
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn bar_hit(&self, x: i32, y: i32) -> i32 {
+        match self.bar.as_ref() {
+            Some(b) => b.item_at(x, y, Point::new(0, 0)),
+            None => -1,
+        }
+    }
+
+    fn on_bar_click(&mut self, idx: i32) {
+        let Some(bar) = self.bar.as_ref() else {
+            return;
+        };
+        if idx < 0 || idx as usize >= bar.items.len() {
+            return;
+        }
+        let item = bar.items[idx as usize].clone();
+        match item.kind {
+            ui::ItemKind::Check => {
+                let new_checked = !item.checked;
+                if self.sub.is_some() {
+                    self.sub = None;
+                }
+                {
+                    let b = self.bar.as_mut().unwrap();
+                    b.uncheck_all_except(idx as usize);
+                    b.items[idx as usize].checked = new_checked;
+                }
+                if !new_checked {
+                    self.state = ST_TOOL;
+                    self.cursor = Cursor::SizeAll;
+                    self.resize_window();
+                    return;
+                }
+                self.state = item.state;
+                self.cursor = if item.state == 8 {
+                    Cursor::IBeam
+                } else {
+                    Cursor::Cross
+                };
+                let s = scale();
+                let bar_ref = self.bar.as_ref().unwrap();
+                let center = bar_ref.item_center_x(idx, Point::new(0, 0)) - bar_ref.x;
+                let bar_y = bar_ref.y;
+                let bar_h = bar_ref.h;
+                let bar_x = bar_ref.x;
+                if let Some(mut sb) = SubBar::new(item.state, None) {
+                    let mut x = bar_x;
+                    if center > sb.w {
+                        x = bar_x + center - sb.w / 2;
+                        sb.triangle_x = sb.w / 2;
+                    } else {
+                        sb.triangle_x = center;
+                    }
+                    sb.x = x;
+                    sb.y = bar_y + bar_h + (2.0 * s) as i32;
+                    self.sub = Some(sb);
+                }
+                self.resize_window();
+            }
+            ui::ItemKind::Action => match item.name {
+                "clipboard" => self.save_clipboard(),
+                "save" => self.save_file(),
+                "undo" => {
+                    self.canvas.undo();
+                    self.sync_undo();
+                    self.invalidate();
+                }
+                "redo" => {
+                    self.canvas.redo();
+                    self.sync_undo();
+                    self.invalidate();
+                }
+                "pin" => {}
+                "close" => crate::win32::app::quit(exit_code::CLOSE),
+                _ => {}
+            },
+        }
+    }
+
+    fn sync_undo(&mut self) {
+        let ready = self.canvas.has_ready();
+        let undo = self.canvas.has_undo_item();
+        if let Some(b) = self.bar.as_mut() {
+            b.set_enabled("undo", ready);
+            b.set_enabled("redo", undo);
+        }
+    }
+
+    fn open_text_editor(&mut self, shape: Option<usize>, img_pos: Point, text: String) {
+        let (color, font_px, bold, italic) = match shape {
+            Some(i) => {
+                let s = &self.canvas.shapes[i];
+                (s.color, s.stroke, s.bold, s.italic)
+            }
+            None => {
+                let st = self.style_for(Kind::Text);
+                (st.color, st.stroke, st.bold, st.italic)
+            }
+        };
+        // 客户区坐标 = 图像坐标 * 缩放
+        let (ox, oy) = self.client_origin();
+        let cx = img_pos.x as f32 * self.scale_num;
+        let cy = img_pos.y as f32 * self.scale_num;
+        let pos = Point::new(ox + cx as i32, oy + cy as i32);
+        let sample = self.sample_color(img_pos.x + 20, img_pos.y + 10);
+        let font_scaled = font_px * self.scale_num;
+        if let Some(mut ed) = TextEditor::open(
+            self.hwnd,
+            pos,
+            &text,
+            color,
+            font_scaled,
+            bold,
+            italic,
+            sample,
+        ) {
+            ed.remeasure();
+            self.editor = Some(ed);
+            self.editor_shape = shape;
+        }
+    }
+
+    fn sample_color(&self, x: i32, y: i32) -> u32 {
+        let b = &self.canvas.bg;
+        if x < 0 || y < 0 || x >= b.w || y >= b.h {
+            return 0xFF80_8080;
+        }
+        b.pixels()[(y * b.w + x) as usize] | 0xFF00_0000
+    }
+
+    fn commit_editor(&mut self) {
+        let Some(mut ed) = self.editor.take() else {
+            return;
+        };
+        ed.remeasure();
+        let r0 = ed.container_rect();
+        let text = ed.text();
+        ed.destroy();
+        let (ox, oy) = self.client_origin();
+        let sc = self.scale_num.max(0.01);
+        let rect = Rect::new(
+            ((r0.x - ox) as f32 / sc) as i32,
+            ((r0.y - oy) as f32 / sc) as i32,
+            (r0.w as f32 / sc) as i32,
+            (r0.h as f32 / sc) as i32,
+        );
+        let idx = self.editor_shape.take();
+        if text.is_empty() {
+            self.canvas.cancel_text(idx);
+        } else {
+            self.canvas.finish_text(idx, rect, text);
+        }
+        self.invalidate();
+    }
+}
+
+impl Handler for Pin {
+    fn proc(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NCCREATE => {
+                    self.hwnd = hwnd;
+                    LRESULT(1)
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => textedit::handle_ctl_color(wp),
+                window::WM_APP_INIT => {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                    LRESULT(0)
+                }
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let g = Graphics::from_hdc(hdc);
+                    let img_w = self.img_w();
+                    let img_h = self.img_h();
+                    // 整窗白底（含工具条区域）
+                    g.fill_rect(0xFFFF_FFFF, &Rect::new(0, 0, rc.right, rc.bottom));
+                    // 图像 + 标注：统一世界变换缩放
+                    g.set_clip(&Rect::new(0, 0, img_w, img_h));
+                    if self.scale_num != 1.0 {
+                        g.set_world_scale(self.scale_num, self.scale_num);
+                    }
+                    g.draw_image_at(&self.canvas.bg, 0, 0);
+                    self.canvas.paint(&g);
+                    g.reset_world();
+                    g.reset_clip();
+
+                    // 缩放比例
+                    if self.scale_num != 1.0 {
+                        let s = scale();
+                        let text = format!("Scale:{:.2}", self.scale_num);
+                        let font = gfx::text_font(10.0 * s, false, false);
+                        let (tw, _) = gfx::measure_text(&text, &font, true);
+                        let r =
+                            Rect::new(0, 0, tw as i32 + (14.0 * s) as i32, (30.0 * s) as i32);
+                        g.fill_rect(gfx::argb(120, 0, 0, 0), &r);
+                        let pen = Pen::new(0xFFFF_FFFF, 1.0 * s);
+                        g.draw_rect_i(&pen, &r);
+                        g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+                    }
+
+                    // 右上角两个按钮
+                    if self.btns_visible {
+                        let s = scale();
+                        let bw = (33.0 * s) as i32;
+                        let bh = (30.0 * s) as i32;
+                        let r1 = Rect::new(img_w - bw * 2, 0, bw, bh);
+                        let r2 = Rect::new(img_w - bw, 0, bw, bh);
+                        g.fill_rect(
+                            gfx::argb(120, 0, 0, 0),
+                            &Rect::new(img_w - bw * 2, 0, bw * 2, bh),
+                        );
+                        if self.btns_hover == 0 {
+                            g.fill_rect(gfx::argb(220, 0, 0, 0), &r1);
+                        } else if self.btns_hover == 1 {
+                            g.fill_rect(gfx::argb(220, 0, 0, 0), &r2);
+                        }
+                        let font = gfx::icon_font(13.0 * s);
+                        let c1 = if self.btns_hover == 0 {
+                            0xFFFF_FFFF
+                        } else {
+                            gfx::argb(188, 255, 255, 255)
+                        };
+                        let c2 = if self.btns_hover == 1 {
+                            0xFFFF_FFFF
+                        } else {
+                            gfx::argb(188, 255, 255, 255)
+                        };
+                        let i1 = char::from_u32(ui::IC_LINE).unwrap_or(' ');
+                        let i2 = char::from_u32(ui::IC_CLOSE).unwrap_or(' ');
+                        g.draw_text(&i1.to_string(), &font, c1, &r1.to_rectf(), 1, 1, true);
+                        g.draw_text(&i2.to_string(), &font, c2, &r2.to_rectf(), 1, 1, true);
+                    }
+
+                    // 工具条
+                    if let Some(bar) = self.bar.as_ref() {
+                        bar.paint(&g, Point::new(0, 0));
+                    }
+                    if let Some(sb) = self.sub.as_ref() {
+                        sb.paint(&g, Point::new(0, 0));
+                    }
+                    drop(g);
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    self.on_mouse_move(x, y);
+                    LRESULT(0)
+                }
+                0x02A3u32 => {
+                    // WM_MOUSELEAVE
+                    self.btns_visible = false;
+                    self.btns_hover = -1;
+                    self.invalidate();
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let _ = SetCapture(hwnd);
+                    self.on_lbutton_down(x, y);
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let _ = ReleaseCapture();
+                    self.dragging = false;
+                    self.moving = false;
+                    if self.state > ST_TOOL {
+                        self.canvas.on_mouse_release();
+                        self.invalidate();
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDBLCLK => {
+                    self.save_clipboard();
+                    LRESULT(0)
+                }
+                WM_RBUTTONDOWN => {
+                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    LRESULT(0)
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    if self.bar.is_some() {
+                        self.bar = None;
+                        self.sub = None;
+                        self.state = ST_START;
+                        self.cursor = Cursor::SizeAll;
+                    }
+                    if delta > 0 {
+                        self.scale_num += 0.06;
+                    } else {
+                        self.scale_num -= 0.06;
+                    }
+                    if self.scale_num < 0.06 {
+                        self.scale_num = 0.06;
+                    }
+                    self.resize_window();
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    let vk = wp.0 as u16;
+                    if vk == VK_ESCAPE.0 {
+                        crate::win32::app::quit(exit_code::ESC);
+                        return LRESULT(0);
+                    }
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    if ctrl {
+                        match vk as u8 as char {
+                            'S' => self.save_file(),
+                            'C' => self.save_clipboard(),
+                            'Z' => {
+                                self.canvas.undo();
+                                self.sync_undo();
+                                self.invalidate();
+                            }
+                            'Y' => {
+                                self.canvas.redo();
+                                self.sync_undo();
+                                self.invalidate();
+                            }
+                            _ => {}
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_SETCURSOR => {
+                    if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+                        window::apply_cursor(self.cursor);
+                        return LRESULT(1);
+                    }
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                textedit::WM_APP_TEXT_DONE => {
+                    self.commit_editor();
+                    LRESULT(0)
+                }
+                textedit::WM_APP_TEXT_RESIZE => {
+                    if lp.0 == 1 {
+                        if let Some(ed) = self.editor.as_mut() {
+                            ed.remeasure();
+                        }
+                    } else {
+                        let delta = wp.0 as i16 as i32;
+                        if let Some(ed) = self.editor.as_mut() {
+                            let px = ed.font_px + if delta > 0 { 1.0 } else { -1.0 };
+                            ed.set_font_size(px);
+                        }
+                    }
+                    self.invalidate();
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    crate::win32::app::quit(exit_code::CLOSE);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+    }
+}
+
+impl Pin {
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        let s = scale();
+        if !self.btns_visible {
+            self.btns_visible = true;
+            unsafe {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.invalidate();
+        }
+        let img_w = self.img_w();
+        let img_h = self.img_h();
+
+        // 右上角按钮
+        if y < (30.0 * s) as i32 && x >= img_w - (66.0 * s) as i32 && x < img_w {
+            let half = img_w - (33.0 * s) as i32;
+            let idx = if x < half { 0 } else { 1 };
+            if self.btns_hover != idx {
+                self.btns_hover = idx;
+                self.invalidate();
+            }
+        } else if self.btns_hover != -1 {
+            self.btns_hover = -1;
+            self.invalidate();
+        }
+
+        // 工具条
+        if self.bar.is_some() {
+            let idx = self.bar_hit(x, y);
+            let mut need_repaint = false;
+            let mut tip: Option<&'static str> = None;
+            if let Some(bar) = self.bar.as_mut() {
+                if bar.hover != idx {
+                    bar.hover = idx;
+                    need_repaint = true;
+                    if idx >= 0 {
+                        tip = Some(bar.items[idx as usize].name);
+                    }
+                }
+            }
+            if need_repaint {
+                self.invalidate();
+                match tip {
+                    Some(name) => ui::tooltip_for(name),
+                    None => Tooltip::hide(),
+                }
+            }
+            if idx >= 0 {
+                self.cursor = Cursor::Hand;
+                return;
+            }
+            let mut hk = HoverKind::None;
+            let mut changed = false;
+            if let Some(sub) = self.sub.as_mut() {
+                hk = sub.hit(x, y, Point::new(0, 0));
+                if sub.hover_kind != hk {
+                    sub.hover_kind = hk;
+                    changed = true;
+                }
+                if hk == HoverKind::Slider && sub.slider.map(|sl| sl.dragging).unwrap_or(false) {
+                    sub.set_slider_by_x(x, Point::new(0, 0));
+                    changed = true;
+                }
+            }
+            if changed {
+                self.invalidate();
+            }
+            if hk != HoverKind::None {
+                self.cursor = Cursor::Hand;
+                return;
+            }
+        }
+
+        if y > img_h {
+            return;
+        }
+
+        // 设备坐标 → 图像坐标
+        let sc = self.scale_num.max(0.01);
+        let ix = x as f32 / sc;
+        let iy = y as f32 / sc;
+
+        if self.dragging {
+            if self.state > ST_TOOL {
+                self.canvas.on_mouse_drag(ix, iy, is_shift());
+                self.invalidate();
+            } else if self.moving {
+                let dx = x - self.press.x;
+                let dy = y - self.press.y;
+                unsafe {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(self.hwnd, &mut rc);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        rc.left + dx,
+                        rc.top + dy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            return;
+        }
+
+        if self.state > ST_TOOL {
+            match self.canvas.on_mouse_move(ix, iy) {
+                Some(c) => self.cursor = c,
+                None => {
+                    self.cursor = if self.state == 8 {
+                        Cursor::IBeam
+                    } else {
+                        Cursor::Cross
+                    };
+                }
+            }
+            self.invalidate();
+        } else {
+            self.cursor = Cursor::SizeAll;
+        }
+    }
+
+    fn on_lbutton_down(&mut self, x: i32, y: i32) {
+        let s = scale();
+        let img_w = self.img_w();
+        let img_h = self.img_h();
+        if self.editor.is_some() {
+            self.commit_editor();
+        }
+        if y < (30.0 * s) as i32
+            && x >= img_w - (66.0 * s) as i32
+            && x < img_w
+            && self.btns_visible
+        {
+            if self.btns_hover == 0 {
+                self.reset_tool();
+            } else if self.btns_hover == 1 {
+                crate::win32::app::quit(exit_code::CLOSE);
+            }
+            return;
+        }
+        if self.bar.is_some() {
+            let idx = self.bar_hit(x, y);
+            if idx >= 0 {
+                self.on_bar_click(idx);
+                return;
+            }
+            if let Some(sub) = self.sub.as_mut() {
+                let hk = sub.hit(x, y, Point::new(0, 0));
+                match hk {
+                    HoverKind::Check(i) => {
+                        if let Some(c) = sub.checks.get_mut(i) {
+                            c.checked = !c.checked;
+                        }
+                    }
+                    HoverKind::Slider => {
+                        sub.set_slider_by_x(x, Point::new(0, 0));
+                        if let Some(sl) = sub.slider.as_mut() {
+                            sl.dragging = true;
+                        }
+                    }
+                    HoverKind::Color(i) => {
+                        if let Some(c) = sub.color.as_mut() {
+                            c.selected = i;
+                        }
+                    }
+                    HoverKind::None => {}
+                }
+                if hk == HoverKind::Slider {
+                    self.dragging = true;
+                }
+                self.invalidate();
+                return;
+            }
+        }
+        if y > img_h {
+            return;
+        }
+        let sc = self.scale_num.max(0.01);
+        let ix = x as f32 / sc;
+        let iy = y as f32 / sc;
+
+        if self.state > ST_TOOL {
+            let new_kind = self.current_new_kind();
+            let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
+            match self.canvas.on_mouse_press(ix, iy, is_shift(), new_kind, style) {
+                CanvasAction::None => {}
+                CanvasAction::OpenText { shape, pos, text } => {
+                    self.open_text_editor(shape, pos, text);
+                }
+            }
+            self.dragging = true;
+        } else {
+            self.press = Point::new(x, y);
+            self.moving = true;
+            self.dragging = true;
+        }
+    }
+}
+
+fn is_shift() -> bool {
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}

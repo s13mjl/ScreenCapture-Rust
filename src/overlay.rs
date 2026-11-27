@@ -1,0 +1,1562 @@
+//! 全屏遮罩截图窗口（对应 Win/WinFull.cpp + CutMask.cpp + PixelInfo.cpp）
+//!
+//! 性能要点：
+//! * 普通窗口 + 直接 GDI 位块传送（不是分层窗口），4K 全屏重绘 ~1ms
+//! * 预生成"变暗图层"，遮罩每次只是一次不透明拷贝，无需像素级 alpha 混合
+//! * 只有选区内部才合成图形层；工具条直接矢量绘制在同一窗口内
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::{cmd, exit_code};
+use crate::canvas::{Canvas, CanvasAction};
+use crate::geom::{Point, Rect, RectF};
+use crate::shapes::{Kind, Style};
+use crate::textedit::{self, TextEditor};
+use crate::ui::{self, HoverKind, MainBar, SubBar, Tooltip};
+use crate::util;
+use crate::win32::gdi::Bitmap;
+use crate::win32::gfx::{self, Graphics, Pen};
+use crate::win32::window::{self, scale, Cursor, Handler, Window};
+
+pub const ST_START: i32 = 0;
+pub const ST_MASK: i32 = 1;
+pub const ST_TOOL: i32 = 2;
+
+const TIMER_HOVER: usize = 1;
+const TIMER_TOPMOST: usize = 3;
+const TIMER_AUTOEXIT: usize = 4;
+
+pub struct Overlay {
+    pub hwnd: HWND,
+    /// 虚拟屏幕原点（物理像素）
+    pub ox: i32,
+    pub oy: i32,
+    pub w: i32,
+    pub h: i32,
+    pub dark: Bitmap,
+    pub canvas: Canvas,
+    pub mask: Rect,
+    pub win_rects: Vec<Rect>,
+    pub win_hwnds: Vec<HWND>,
+    pub state: i32,
+    pub cursor: Cursor,
+    pub bar: Option<MainBar>,
+    pub bar_visible: bool,
+    pub sub: Option<SubBar>,
+    pos_press: Point,
+    mouse_state: u32,
+    pixel_info: bool,
+    pi_rect: Rect,
+    hover_timer_on: bool,
+    last_mask: Rect,
+    last_text_rect: Rect,
+    editor: Option<TextEditor>,
+    editor_shape: Option<usize>,
+    dragging: bool,
+    pub custom_cap: i32,
+    scale_s: f32,
+    first_painted: bool,
+    logged_first_frame: bool,
+}
+
+pub fn create() -> Option<HWND> {
+    Overlay::create()
+}
+
+impl Overlay {
+    pub fn create() -> Option<HWND> {
+        let vr = window::virtual_screen();
+        let w = vr.right - vr.left;
+        let h = vr.bottom - vr.top;
+        let bg = match crate::win32::gdi::capture_screen(vr.left, vr.top, w, h) {
+            Some(b) => b,
+            None => {
+                window::log("capture_screen 失败");
+                return None;
+            }
+        };
+
+        // 预生成变暗背景（黑色 120/255 覆盖后的不透明图）
+        let dark = bg.darkened(120);
+        let canvas = Canvas::new(bg);
+
+        let ov = Overlay {
+            hwnd: HWND::default(),
+            ox: vr.left,
+            oy: vr.top,
+            w,
+            h,
+            dark,
+            canvas,
+            mask: Rect::ZERO,
+            win_rects: Vec::new(),
+            win_hwnds: Vec::new(),
+            state: ST_START,
+            cursor: Cursor::Cross,
+            bar: None,
+            bar_visible: false,
+            sub: None,
+            pos_press: Point::new(0, 0),
+            mouse_state: 0,
+            pixel_info: true,
+            pi_rect: Rect::ZERO,
+            hover_timer_on: false,
+            last_mask: Rect::ZERO,
+            last_text_rect: Rect::ZERO,
+            editor: None,
+            editor_shape: None,
+            dragging: false,
+            custom_cap: cmd().custom_cap,
+            scale_s: scale(),
+            first_painted: false,
+            logged_first_frame: false,
+        };
+        let hwnd = Window::create(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_POPUP,
+            RECT {
+                left: vr.left,
+                top: vr.top,
+                right: vr.right,
+                bottom: vr.bottom,
+            },
+            None,
+            Box::new(ov),
+            windows::core::w!("ScreenCapture"),
+        );
+        if hwnd.is_invalid() {
+            window::log("CreateWindowExW 失败");
+            return None;
+        }
+        window::log(&format!("窗口创建 hwnd={:?}", hwnd.0));
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), vr.left, vr.top, w, h, SET_WINDOW_POS_FLAGS(0));
+            let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
+        }
+        Some(hwnd)
+    }
+
+    // ------------------------------------------------------------ 几何
+
+    fn local(&self, x: i32, y: i32) -> Point {
+        Point::new(x - self.ox, y - self.oy)
+    }
+
+    fn invalidate(&self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        unsafe {
+            let rc = RECT {
+                left: r.x,
+                top: r.y,
+                right: r.x + r.w,
+                bottom: r.y + r.h,
+            };
+            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
+        }
+    }
+
+    fn invalidate_all(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    // ------------------------------------------------------------ 样式
+
+    fn style_for(&self, kind: Kind) -> Style {
+        let mut st = Style {
+            fill: false,
+            color: gfx::rgb(255, 0, 0),
+            stroke: 2.0 * self.scale_s,
+            bold: false,
+            italic: false,
+            transparent: false,
+        };
+        if let Some(sub) = self.sub.as_ref() {
+            st.stroke = sub.stroke();
+            st.bold = sub.check_state("bold");
+            st.italic = sub.check_state("italic");
+            st.transparent = sub.check_state("lineTransparent");
+            if sub.color.is_some() {
+                st.color = sub.color();
+            }
+            st.fill = match kind {
+                Kind::Rect => sub.check_state("rectFill"),
+                Kind::Ellipse => sub.check_state("ellipseFill"),
+                Kind::Arrow => sub.check_state("arrowFill"),
+                Kind::Number => sub.check_state("numberFill"),
+                Kind::MosaicRect | Kind::MosaicLine => true,
+                _ => false,
+            };
+            if kind == Kind::Line && st.transparent {
+                // 半透明线条：alpha 128
+                let (r, g, b) = gfx::rgb_of(st.color);
+                st.color = gfx::argb(128, r, g, b);
+            }
+        }
+        st
+    }
+
+    fn current_new_kind(&self) -> Option<Kind> {
+        match self.state {
+            3 => Some(Kind::Rect),
+            4 => Some(Kind::Ellipse),
+            5 => Some(Kind::Arrow),
+            6 => Some(Kind::Number),
+            7 => Some(Kind::Line),
+            8 => Some(Kind::Text),
+            9 | 10 => self.sub.as_ref().map(|s| s.new_kind()),
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------ 选区
+
+    fn init_win_rects(&mut self) {
+        self.win_rects.clear();
+        self.win_hwnds.clear();
+        collect_windows(self);
+    }
+
+    fn mask_press(&mut self, x: i32, y: i32) {
+        self.pos_press = Point::new(x, y);
+        self.change_rect_mask(x, y);
+    }
+
+    fn mask_drag(&mut self, x: i32, y: i32) {
+        if self.state == ST_START {
+            if x == self.pos_press.x && y == self.pos_press.y {
+                return;
+            }
+            let old = self.mask;
+            self.mask
+                .set_coords(self.pos_press.x, self.pos_press.y, x, y);
+            self.invalidate_mask_change(old);
+        } else if self.state == ST_TOOL {
+            if self.mouse_state == 0 {
+                self.move_mask_rect(x, y);
+            } else {
+                self.change_rect_mask(x, y);
+            }
+        }
+    }
+
+    fn mask_move(&mut self, x: i32, y: i32) {
+        if self.state == ST_START {
+            for r in &self.win_rects {
+                if r.contains(Point::new(x, y)) {
+                    if self.mask == *r {
+                        return;
+                    }
+                    let old = self.mask;
+                    self.mask = *r;
+                    self.invalidate_mask_change(old);
+                    return;
+                }
+            }
+        } else if self.state <= ST_TOOL {
+            self.change_mouse_state(x, y);
+        }
+    }
+
+    fn move_mask_rect(&mut self, x: i32, y: i32) {
+        let span = Point::new(x - self.pos_press.x, y - self.pos_press.y);
+        self.pos_press = Point::new(x, y);
+        let mut tx = self.mask.x + span.x;
+        let mut ty = self.mask.y + span.y;
+        if tx < 0 {
+            tx = 0;
+        }
+        if ty < 0 {
+            ty = 0;
+        }
+        if tx + self.mask.w > self.w {
+            tx = self.w - self.mask.w;
+        }
+        if ty + self.mask.h > self.h {
+            ty = self.h - self.mask.h;
+        }
+        let old = self.mask;
+        self.mask.x = tx;
+        self.mask.y = ty;
+        self.invalidate_mask_change(old);
+    }
+
+    fn change_rect_mask(&mut self, x: i32, y: i32) {
+        let old = self.mask;
+        match self.mouse_state {
+            1 => self.mask.set_coords(x, y, self.mask.right(), self.mask.bottom()),
+            2 => {
+                self.mask.set_coords(self.mask.x, y, self.mask.right(), self.mask.bottom());
+            }
+            3 => self.mask.set_coords(self.mask.x, y, x, self.mask.bottom()),
+            4 => {
+                self.mask.set_coords(self.mask.x, self.mask.y, x, self.mask.bottom());
+            }
+            5 => self.mask.set_coords(self.mask.x, self.mask.y, x, y),
+            6 => self.mask.set_coords(self.mask.x, self.mask.y, self.mask.right(), y),
+            7 => self.mask.set_coords(x, self.mask.y, self.mask.right(), y),
+            8 => self.mask.set_coords(x, self.mask.y, self.mask.right(), self.mask.bottom()),
+            _ => {}
+        }
+        self.invalidate_mask_change(old);
+    }
+
+    fn change_mouse_state(&mut self, x: i32, y: i32) {
+        let l = self.mask.left();
+        let t = self.mask.top();
+        let r = self.mask.right();
+        let b = self.mask.bottom();
+        let (cur, st) = if x > l + 1 && y > t + 1 && x < r - 1 && y < b - 1 {
+            (Cursor::SizeAll, 0)
+        } else if x <= l && y <= t {
+            (Cursor::SizeFDiag, 1)
+        } else if x >= l && x <= r && y <= t {
+            (Cursor::SizeVer, 2)
+        } else if x >= r && y <= t {
+            (Cursor::SizeBDiag, 3)
+        } else if x >= r && y >= t && y <= b {
+            (Cursor::SizeHor, 4)
+        } else if x >= r && y >= b {
+            (Cursor::SizeFDiag, 5)
+        } else if x >= l && x <= r && y >= b {
+            (Cursor::SizeVer, 6)
+        } else if x <= l && y >= b {
+            (Cursor::SizeBDiag, 7)
+        } else {
+            (Cursor::SizeHor, 8)
+        };
+        self.mouse_state = st;
+        self.cursor = cur;
+    }
+
+    // ------------------------------------------------------------ 保存
+
+    fn target_image(&self) -> Bitmap {
+        let m = self.mask;
+        self.canvas.target_image(&m)
+    }
+
+    fn save_to_clipboard(&mut self) {
+        let img = self.target_image();
+        util::img_to_clipboard(&img);
+        crate::win32::app::quit(exit_code::CLIPBOARD);
+    }
+
+    fn save_to_file(&mut self) {
+        let img = self.target_image();
+        if util::save_to_file(&img) {
+            crate::win32::app::quit(exit_code::SAVE_FILE);
+        }
+    }
+
+    // ------------------------------------------------------------ 工具条
+
+    fn show_bar(&mut self) {
+        if self.bar.is_none() {
+            let mut b = MainBar::new(false);
+            b.x = 0;
+            b.y = 0;
+            self.bar = Some(b);
+            self.sync_undo_buttons();
+        }
+        self.bar_visible = true;
+        self.confirm_bar_pos();
+        let r = self.bar.as_ref().unwrap().rect();
+        self.invalidate(r);
+    }
+
+    fn confirm_bar_pos(&mut self) {
+        let s = self.scale_s;
+        let br = self.mask.bottom_right();
+        let tr = Point::new(self.mask.right(), self.mask.y);
+        let (bw, bh) = {
+            let b = self.bar.as_ref().unwrap();
+            (b.w, b.h)
+        };
+        let mut left = br.x + self.ox - bw;
+        let mut top = br.y + self.oy + (6.0 * s) as i32;
+        let height_span = (6.0 * s) as i32 * 3 + bh * 2;
+        let mut pos_state = 0;
+        match window::screen_at(br.x + self.ox, br.y + self.oy + height_span) {
+            Some(scr) => {
+                if window::screen_at(left, top).is_none() {
+                    left = scr.left;
+                }
+            }
+            None => match window::screen_at(tr.x + self.ox, tr.y + self.oy - height_span) {
+                Some(scr) => {
+                    top = tr.y + self.oy - bh - (6.0 * s) as i32;
+                    pos_state = 1;
+                    if window::screen_at(left, tr.y + self.oy - height_span).is_none() {
+                        left = scr.left;
+                    }
+                }
+                None => {
+                    top = br.y + self.oy - bh - (6.0 * s) as i32;
+                    pos_state = 2;
+                    if let Some(scr) = window::screen_at(br.x + self.ox, top) {
+                        if window::screen_at(left, top).is_none() {
+                            left = scr.left;
+                        }
+                    }
+                }
+            },
+        }
+        if let Some(b) = self.bar.as_mut() {
+            b.pos_state = pos_state;
+            b.x = left - self.ox;
+            b.y = top - self.oy;
+        }
+    }
+
+    fn hide_bar(&mut self) {
+        self.bar_visible = false;
+        if let Some(b) = self.bar.as_ref() {
+            let r = b.rect();
+            self.invalidate(r);
+        }
+        if let Some(sb) = self.sub.take() {
+            let r = sb.rect();
+            self.invalidate(r);
+        }
+        Tooltip::hide();
+    }
+
+    fn bar_hit(&self, x: i32, y: i32) -> i32 {
+        if !self.bar_visible {
+            return -1;
+        }
+        match self.bar.as_ref() {
+            Some(b) => b.item_at(x, y, Point::new(0, 0)),
+            None => -1,
+        }
+    }
+
+    fn in_sub(&self, x: i32, y: i32) -> bool {
+        match self.sub.as_ref() {
+            Some(sb) => sb.rect().contains(Point::new(x, y)),
+            None => false,
+        }
+    }
+
+    fn on_bar_click(&mut self, idx: i32) {
+        let Some(bar) = self.bar.as_ref() else {
+            return;
+        };
+        if idx < 0 || idx as usize >= bar.items.len() {
+            return;
+        }
+        let item = bar.items[idx as usize].clone();
+        match item.kind {
+            ui::ItemKind::Check => {
+                let new_checked = !item.checked;
+                // 关闭已有子工具条
+                if let Some(sb) = self.sub.take() {
+                    let r = sb.rect();
+                    self.invalidate(r);
+                }
+                {
+                    let b = self.bar.as_mut().unwrap();
+                    b.uncheck_all_except(idx as usize);
+                    b.items[idx as usize].checked = new_checked;
+                }
+                if !new_checked {
+                    self.state = ST_TOOL;
+                    self.cursor = Cursor::Cross;
+                    self.invalidate(self.bar.as_ref().unwrap().rect());
+                    Tooltip::hide();
+                    return;
+                }
+                self.state = item.state;
+                self.cursor = if item.state == 8 {
+                    Cursor::IBeam
+                } else {
+                    Cursor::Cross
+                };
+                let bar_ref = self.bar.as_ref().unwrap();
+                let center = bar_ref.item_center_x(idx, Point::new(0, 0)) - bar_ref.x;
+                self.bar.as_mut().unwrap().checked_center_x = center;
+                self.open_sub_bar(item.state);
+                self.invalidate_all();
+                Tooltip::hide();
+            }
+            ui::ItemKind::Action => {
+                if !item.enabled {
+                    return;
+                }
+                match item.name {
+                    "clipboard" => self.save_to_clipboard(),
+                    "save" => self.save_to_file(),
+                    "undo" => {
+                        self.canvas.undo();
+                        self.sync_undo_buttons();
+                        self.invalidate_all();
+                    }
+                    "redo" => {
+                        self.canvas.redo();
+                        self.sync_undo_buttons();
+                        self.invalidate_all();
+                    }
+                    "pin" => {
+                        crate::pin::pin_from_overlay(self);
+                    }
+                    "close" => {
+                        crate::win32::app::quit(exit_code::CLOSE);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn sync_undo_buttons(&mut self) {
+        let has_ready = self.canvas.has_ready();
+        let has_undo = self.canvas.has_undo_item();
+        if let Some(b) = self.bar.as_mut() {
+            b.set_enabled("undo", has_ready);
+            b.set_enabled("redo", has_undo);
+        }
+    }
+
+    fn open_sub_bar(&mut self, tool_state: i32) {
+        let s = self.scale_s;
+        let Some(mut sb) = SubBar::new(tool_state, None) else {
+            return;
+        };
+        let bar = self.bar.as_ref().unwrap();
+        let bx = bar.x;
+        let by = bar.y + bar.h + (2.0 * s) as i32;
+        let center = bar.checked_center_x;
+        let mut x = bx;
+        if center > sb.w {
+            x = bx + center - sb.w / 2;
+            sb.triangle_x = sb.w / 2;
+        } else {
+            sb.triangle_x = center;
+        }
+        sb.x = x;
+        sb.y = by;
+        self.sub = Some(sb);
+    }
+
+    fn sub_click(&mut self, hk: HoverKind, x: i32) {
+        let Some(sb) = self.sub.as_mut() else {
+            return;
+        };
+        match hk {
+            HoverKind::Check(i) => {
+                if let Some(c) = sb.checks.get_mut(i) {
+                    c.checked = !c.checked;
+                }
+            }
+            HoverKind::Slider => {
+                sb.set_slider_by_x(x, Point::new(0, 0));
+                sb.slider.as_mut().unwrap().dragging = true;
+            }
+            HoverKind::Color(i) => {
+                if let Some(c) = sb.color.as_mut() {
+                    c.selected = i;
+                }
+            }
+            HoverKind::None => {}
+        }
+        self.invalidate_all();
+    }
+
+    // ------------------------------------------------------------ 文本
+
+    fn open_text_editor(&mut self, shape: Option<usize>, pos: Point, text: String) {
+        let (color, font_px, bold, italic) = match shape {
+            Some(i) => {
+                let s = &self.canvas.shapes[i];
+                (s.color, s.stroke, s.bold, s.italic)
+            }
+            None => {
+                let st = self.style_for(Kind::Text);
+                (st.color, st.stroke, st.bold, st.italic)
+            }
+        };
+        // 取样局部颜色作为抠色键
+        let local = Point::new(pos.x, pos.y);
+        let sample = self.sample_color(local.x + 20, local.y + 10);
+        match TextEditor::open(
+            self.hwnd,
+            pos,
+            &text,
+            color,
+            font_px,
+            bold,
+            italic,
+            sample,
+        ) {
+            Some(mut ed) => {
+                ed.remeasure();
+                let r = ed.container_rect();
+                self.editor = Some(ed);
+                self.editor_shape = shape;
+                self.invalidate(r.adjusted(-4, -4, 4, 4));
+            }
+            None => {}
+        }
+    }
+
+    fn sample_color(&self, x: i32, y: i32) -> u32 {
+        if x < 0 || y < 0 || x >= self.canvas.bg.w || y >= self.canvas.bg.h {
+            return 0xFF80_8080;
+        }
+        let p = self.canvas.bg.pixels()[(y * self.canvas.bg.w + x) as usize];
+        p | 0xFF00_0000
+    }
+
+    fn commit_editor(&mut self) {
+        let Some(mut ed) = self.editor.take() else {
+            return;
+        };
+        // 提交前重新测量，避免"重排消息仍在队列里"导致尺寸过小
+        ed.remeasure();
+        let text = ed.text();
+        let rect = ed.container_rect();
+        ed.destroy();
+        let shape_idx = self.editor_shape.take();
+        if text.is_empty() {
+            self.canvas.cancel_text(shape_idx);
+        } else {
+            self.canvas.finish_text(shape_idx, rect, text);
+        }
+        self.invalidate(rect.adjusted(-8, -8, 8, 8));
+    }
+
+    // ------------------------------------------------------------ 绘制
+
+    fn paint(&mut self, hwnd: HWND) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            // 注意：BeginPaint 之后更新区已被验证，必须用 ps.rcPaint
+            let upd = ps.rcPaint;
+            let dirty = Rect::new(
+                upd.left,
+                upd.top,
+                (upd.right - upd.left).max(1),
+                (upd.bottom - upd.top).max(1),
+            );
+            self.paint_dc(hdc, &dirty);
+            let _ = EndPaint(hwnd, &ps);
+            if !self.logged_first_frame {
+                self.logged_first_frame = true;
+                window::log(&format!("首帧完成 {}ms", window::elapsed_ms()));
+            }
+        }
+    }
+
+    /// 把画面绘制到指定 DC（可用于"显示前先画好首帧"）
+    fn paint_dc(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, dirty: &Rect) {
+        {
+            let dirty = *dirty;
+
+            if !self.first_painted {
+                self.first_painted = true;
+            }
+            // 1) 变暗背景（不透明拷贝，最快路径）
+            self.dark.blit_to(hdc, dirty.x, dirty.y, &dirty);
+
+            let g = Graphics::from_hdc(hdc);
+            g.set_clip(&dirty);
+
+            if !self.mask.is_empty() && self.mask.intersects(&dirty) {
+                // 2) 选区恢复亮度
+                self.canvas.bg.blit_to(hdc, self.mask.x, self.mask.y, &self.mask);
+                // 3) 选区内的图形层 + 正在绘制元素 + 控制点
+                let inner = self.mask.intersect(&dirty);
+                if !inner.is_empty() {
+                    g.set_clip(&inner);
+                    self.canvas.paint(&g);
+                    g.set_clip(&dirty);
+                }
+                // 4) 选区边框
+                let pen = Pen::new(0xFF16_76FF, 1.5 * self.scale_s);
+                g.draw_rect_i(
+                    &pen,
+                    &Rect::new(self.mask.x, self.mask.y, self.mask.w, self.mask.h),
+                );
+                // 5) 尺寸文字
+                self.paint_size_text(&g);
+            }
+
+            // 6) 放大镜
+            if self.pixel_info && self.state == ST_START {
+                self.paint_pixel_info(&g);
+            }
+
+            // 7) 工具条
+            if self.bar_visible {
+                if let Some(bar) = self.bar.as_ref() {
+                    bar.paint(&g, Point::new(0, 0));
+                }
+            }
+            if let Some(sb) = self.sub.as_ref() {
+                sb.paint(&g, Point::new(0, 0));
+            }
+
+            // 8) 文本编辑框虚线边框
+            if let Some(ed) = self.editor.as_ref() {
+                let r = ed.container_rect();
+                let pen = Pen::new(ed.color, 1.0 * self.scale_s).dashed(&[3.0, 3.0]);
+                g.draw_rect(
+                    &pen,
+                    &RectF::new(
+                        (r.x + 1) as f32,
+                        (r.y + 1) as f32,
+                        (r.w - 2) as f32,
+                        (r.h - 2) as f32,
+                    ),
+                );
+            }
+
+            drop(g);
+        }
+    }
+
+    fn size_text_rect_of(&self, m: &Rect) -> Rect {
+        let s = self.scale_s;
+        let text = format!(
+            "X:{} Y:{} R:{} B:{} W:{} H:{}",
+            m.x,
+            m.y,
+            m.right(),
+            m.bottom(),
+            m.w,
+            m.h
+        );
+        let font = gfx::text_font(10.0 * s, false, false);
+        let (tw, _) = gfx::measure_text(&text, &font, true);
+        let w = tw as i32 + (14.0 * s) as i32;
+        let h = (22.0 * s) as i32;
+        if m.y - (25.0 * s) as i32 >= 0 {
+            Rect::new(m.x, m.y - (25.0 * s) as i32, w, h)
+        } else {
+            Rect::new(m.x + (2.0 * s) as i32, m.y + (2.0 * s) as i32, w, h)
+        }
+    }
+
+    fn size_text_rect(&self) -> Rect {
+        self.size_text_rect_of(&self.mask)
+    }
+
+    /// 选区变化时同时刷新旧/新的选区与尺寸文字
+    fn invalidate_mask_change(&mut self, old: Rect) {
+        let a = old.union(&self.mask);
+        let b = self.size_text_rect_of(&old).union(&self.size_text_rect_of(&self.mask));
+        self.invalidate(a);
+        self.invalidate(b);
+    }
+
+    fn paint_size_text(&self, g: &Graphics) {
+        let s = self.scale_s;
+        let r = self.size_text_rect();
+        let text = format!(
+            "X:{} Y:{} R:{} B:{} W:{} H:{}",
+            self.mask.x,
+            self.mask.y,
+            self.mask.right(),
+            self.mask.bottom(),
+            self.mask.w,
+            self.mask.h
+        );
+        ui::fill_round_rect(g, gfx::argb(120, 0, 0, 0), &r, 3.0 * s);
+        let pen = Pen::new(0xFFFF_FFFF, 1.0 * s);
+        g.draw_rect_i(&pen, &r);
+        let font = gfx::text_font(10.0 * s, false, false);
+        g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+    }
+
+    fn pixel_info_rect(&self, cx: i32, cy: i32) -> Rect {
+        let s = self.scale_s;
+        let w = (180.0 * s) as i32;
+        let h = (170.0 * s) as i32;
+        let span = (10.0 * s) as i32;
+        let in_screen = |x: i32, y: i32| window::pos_in_screen(x + self.ox, y + self.oy);
+        if in_screen(cx + w + span, cy + h + span) {
+            Rect::new(cx + span, cy + span, w, h)
+        } else if in_screen(cx - w - span, cy + h + span) {
+            Rect::new(cx - span - w, cy + span, w, h)
+        } else if in_screen(cx + w + span, cy - h - span) {
+            Rect::new(cx + span, cy - h - span, w, h)
+        } else {
+            Rect::new(cx - span - w, cy - h - span, w, h)
+        }
+    }
+
+    fn paint_pixel_info(&self, g: &Graphics) {
+        let s = self.scale_s;
+        let p = window::screen_cursor_pos();
+        let cx = p.x - self.ox;
+        let cy = p.y - self.oy;
+        let r = self.pixel_info_rect(cx, cy);
+        // 背景
+        g.fill_rect(gfx::argb(168, 0, 0, 0), &r);
+        // 放大 5 倍的 36x20 区域 → 180x100
+        let src_w = (36.0 * s) as i32;
+        let src_h = (20.0 * s) as i32;
+        let mut sx = cx - src_w / 2;
+        let mut sy = cy - src_h / 2;
+        sx = sx.clamp(0, (self.canvas.bg.w - src_w).max(0));
+        sy = sy.clamp(0, (self.canvas.bg.h - src_h).max(0));
+        g.draw_image(
+            &self.canvas.bg,
+            &Rect::new(r.x, r.y, (180.0 * s) as i32, (100.0 * s) as i32),
+            &Rect::new(sx, sy, src_w, src_h),
+        );
+        // 十字准星
+        let c1 = Rect::new(r.x, r.y + (46.0 * s) as i32, (180.0 * s) as i32, (8.0 * s) as i32);
+        let c2 = Rect::new(r.x + (86.0 * s) as i32, r.y, (8.0 * s) as i32, (100.0 * s) as i32);
+        g.fill_rect(gfx::argb(110, 22, 119, 255), &c1);
+        g.fill_rect(gfx::argb(110, 22, 119, 255), &c2);
+        // 文字
+        let color = self.sample_color(cx, cy);
+        let (rr, gg, bb) = gfx::rgb_of(color);
+        let (c, m, y, k) = gfx::cmyk_of(color);
+        let font = gfx::text_font(9.33 * s, false, false);
+        let lines = [
+            format!("HEX (Ctrl+H) : {}", gfx::hex_of(color)),
+            format!("RGB (Ctrl+R) : {},{},{}", rr, gg, bb),
+            format!("CMYK (Ctrl+K) : {},{},{},{}", c, m, y, k),
+            format!(
+                "POS (Ctrl+P) : X:{} Y:{}",
+                p.x,
+                p.y
+            ),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            let yy = r.y as f32 + (114.0 + 16.0 * i as f32) * s;
+            g.draw_text(
+                line,
+                &font,
+                0xFFFF_FFFF,
+                &RectF::new(r.x as f32 + 8.0 * s, yy - 10.0 * s, r.w as f32 - 16.0 * s, 14.0 * s),
+                0,
+                0,
+                true,
+            );
+        }
+        // 边框
+        let pen = Pen::new(gfx::argb(168, 0, 0, 0), 1.0 * s);
+        g.draw_rect_i(&pen, &r);
+    }
+
+    // ------------------------------------------------------------ 事件
+
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        // 工具条悬停
+        if self.bar_visible {
+            let idx = self.bar_hit(x, y);
+            let mut hovered_name = None;
+            let mut rect_to_update = Rect::ZERO;
+            if let Some(bar) = self.bar.as_mut() {
+                if bar.hover != idx {
+                    bar.hover = idx;
+                    rect_to_update = bar.rect();
+                    if idx >= 0 {
+                        hovered_name = Some(bar.items[idx as usize].name);
+                    }
+                }
+            }
+            if !rect_to_update.is_empty() {
+                self.invalidate(rect_to_update);
+                match hovered_name {
+                    Some(name) => ui::tooltip_for(name),
+                    None => Tooltip::hide(),
+                }
+            }
+            if idx >= 0 {
+                self.cursor = Cursor::Hand;
+                return;
+            }
+        }
+        if self.sub.is_some() {
+            let hk = self.sub.as_ref().unwrap().hit(x, y, Point::new(0, 0));
+            let changed = self.sub.as_ref().unwrap().hover_kind != hk;
+            if changed {
+                let rect = self.sub.as_ref().unwrap().rect();
+                {
+                    let sb = self.sub.as_mut().unwrap();
+                    sb.hover_kind = hk;
+                }
+                self.invalidate(rect);
+                match hk {
+                    HoverKind::Check(i) => {
+                        let name = self.sub.as_ref().unwrap().checks[i].name;
+                        ui::tooltip_for(name);
+                    }
+                    HoverKind::Color(i) => {
+                        let text = crate::lang::t(crate::app::lang(), ui::COLOR_NAMES[i]);
+                        let p = window::screen_cursor_pos();
+                        Tooltip::show(text, p.x, p.y);
+                    }
+                    HoverKind::Slider => {
+                        self.show_slider_tip(x);
+                    }
+                    HoverKind::None => Tooltip::hide(),
+                }
+            } else if hk == HoverKind::Slider {
+                self.show_slider_tip(x);
+            }
+            // 拖动滑块
+            if hk == HoverKind::Slider && self.dragging {
+                if let Some(sb) = self.sub.as_mut() {
+                    sb.set_slider_by_x(x, Point::new(0, 0));
+                }
+                if let Some(sb) = self.sub.as_ref() {
+                    let rect = sb.rect();
+                    self.invalidate(rect);
+                }
+                return;
+            }
+            if hk != HoverKind::None {
+                self.cursor = Cursor::Hand;
+                return;
+            }
+        }
+
+        // 左键拖动
+        if self.dragging {
+            if self.state <= ST_TOOL {
+                self.mask_drag(x, y);
+            } else {
+                let old = self.cur_bounds();
+                self.canvas.on_mouse_drag(x as f32, y as f32, is_shift_down());
+                let new = self.cur_bounds();
+                self.invalidate(old.union(&new));
+            }
+            return;
+        }
+
+        if self.state <= ST_TOOL {
+            if self.state == ST_START {
+                // 放大镜跟随
+                let old = self.pi_rect;
+                let p = window::screen_cursor_pos();
+                self.pi_rect = self.pixel_info_rect(p.x - self.ox, p.y - self.oy);
+                self.invalidate(old.union(&self.pi_rect));
+                self.pixel_info = true;
+            }
+            self.mask_move(x, y);
+            window::apply_cursor(self.cursor);
+        } else {
+            let old = self.hover_bounds();
+            match self.canvas.on_mouse_move(x as f32, y as f32) {
+                Some(c) => {
+                    self.cursor = c;
+                    window::apply_cursor(c);
+                }
+                None => {
+                    let c = if self.state == 8 {
+                        Cursor::IBeam
+                    } else {
+                        Cursor::Cross
+                    };
+                    self.cursor = c;
+                    window::apply_cursor(c);
+                }
+            }
+            self.invalidate(old.union(&self.hover_bounds()));
+            self.set_hover_timer();
+        }
+    }
+
+    /// 当前悬停元素的包围盒
+    fn hover_bounds(&self) -> Rect {
+        match self.canvas.hover.and_then(|i| self.canvas.shapes.get(i)) {
+            Some(s) => s.bounds(),
+            None => Rect::ZERO,
+        }
+    }
+
+    fn cur_bounds(&self) -> Rect {
+        match self.canvas.cur.as_ref() {
+            Some(c) => c.bounds(),
+            None => Rect::ZERO,
+        }
+    }
+
+    fn show_slider_tip(&self, x: i32) {
+        let s = self.scale_s;
+        if let Some(sb) = self.sub.as_ref() {
+            if let Some(sl) = sb.slider {
+                let text = format!(
+                    "{}{}",
+                    crate::lang::t(crate::app::lang(), "strokeCtrl"),
+                    sl.value
+                );
+                let kx = sb.x + sl.knob_x() as i32 - (10.0 * s) as i32;
+                let ky = sb.y - (30.0 * s) as i32;
+                let _ = x;
+                Tooltip::show_at(&text, kx + self.ox, ky + self.oy);
+            }
+        }
+    }
+
+    fn set_hover_timer(&mut self) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_HOVER, 800, None);
+            self.hover_timer_on = true;
+        }
+    }
+
+    fn on_mouse_down(&mut self, x: i32, y: i32) {
+        if self.editor.is_some() {
+            // 点击遮罩 → 提交编辑
+            self.commit_editor();
+        }
+        // 工具条
+        if self.bar_visible {
+            let idx = self.bar_hit(x, y);
+            if idx >= 0 {
+                self.on_bar_click(idx);
+                return;
+            }
+        }
+        if self.in_sub(x, y) {
+            let hk = self.sub.as_ref().unwrap().hit(x, y, Point::new(0, 0));
+            if hk != HoverKind::None {
+                self.sub_click(hk, x);
+                return;
+            }
+        }
+
+        self.dragging = true;
+        if self.state < ST_MASK {
+            self.pixel_info = false;
+            let old = self.pi_rect;
+            self.pi_rect = Rect::ZERO;
+            self.invalidate(old);
+            self.mask_press(x, y);
+        } else if self.state <= ST_TOOL {
+            if let Some(b) = self.bar.as_ref() {
+                if !b.rect().is_empty() {
+                    // ToolMain::hide()
+                    self.hide_bar();
+                }
+            }
+            self.mask_press(x, y);
+        } else {
+            let new_kind = self.current_new_kind();
+            let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
+            let old = self.cur_bounds();
+            match self.canvas.on_mouse_press(
+                x as f32,
+                y as f32,
+                is_shift_down(),
+                new_kind,
+                style,
+            ) {
+                CanvasAction::None => {}
+                CanvasAction::OpenText { shape, pos, text } => {
+                    self.open_text_editor(shape, pos, text);
+                }
+            }
+            self.invalidate(old);
+            self.invalidate_all();
+            self.dragging = true;
+        }
+    }
+
+    fn on_mouse_up(&mut self, _x: i32, _y: i32) {
+        if let Some(sb) = self.sub.as_mut() {
+            if let Some(sl) = sb.slider.as_mut() {
+                sl.dragging = false;
+            }
+        }
+        if self.dragging {
+            self.dragging = false;
+            if self.state <= ST_TOOL {
+                self.mask = self.mask.normalized();
+                if self.state == ST_START {
+                    if self.custom_cap == 0 {
+                        self.save_to_file();
+                        return;
+                    } else if self.custom_cap == 1 {
+                        self.save_to_clipboard();
+                        return;
+                    }
+                    self.state = ST_TOOL;
+                    self.mouse_state = 0;
+                    self.show_bar();
+                    self.sync_undo_buttons();
+                    self.invalidate_all();
+                } else {
+                    self.invalidate_all();
+                }
+            } else {
+                let old = self.cur_bounds();
+                self.canvas.on_mouse_release();
+                self.sync_undo_buttons();
+                self.invalidate(old);
+                self.invalidate_all();
+                self.set_hover_timer();
+            }
+        }
+    }
+
+    fn on_key(&mut self, vk: u16, ctrl: bool) {
+        match vk {
+            0x1B => {
+                crate::win32::app::quit(exit_code::ESC);
+            }
+            0x25 => self.move_cursor(-1, 0),
+            0x26 => self.move_cursor(0, -1),
+            0x27 => self.move_cursor(1, 0),
+            0x28 => self.move_cursor(0, 1),
+            0x2E | 0x08 => {
+                // Delete / Backspace
+                if self.canvas.remove_hover() {
+                    self.sync_undo_buttons();
+                    self.invalidate_all();
+                }
+            }
+            0x0D => self.save_to_clipboard(),
+            _ => {
+                if ctrl {
+                    match vk as u8 as char {
+                        'Z' => {
+                            self.canvas.undo();
+                            self.sync_undo_buttons();
+                            self.invalidate_all();
+                        }
+                        'Y' => {
+                            self.canvas.redo();
+                            self.sync_undo_buttons();
+                            self.invalidate_all();
+                        }
+                        'S' => self.save_to_file(),
+                        'C' => self.save_to_clipboard(),
+                        'R' => util::copy_color_and_exit(0),
+                        'H' => util::copy_color_and_exit(1),
+                        'K' => util::copy_color_and_exit(2),
+                        'P' => {
+                            let p = window::screen_cursor_pos();
+                            crate::win32::gdi::set_clipboard_text(&format!("{},{}", p.x, p.y));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn move_cursor(&self, dx: i32, dy: i32) {
+        let p = window::screen_cursor_pos();
+        unsafe {
+            let _ = SetCursorPos(p.x + dx, p.y + dy);
+        }
+    }
+}
+
+fn is_shift_down() -> bool {
+    unsafe {
+        let s = GetKeyState(VK_SHIFT.0 as i32);
+        s < 0
+    }
+}
+
+fn ctrl_down() -> bool {
+    unsafe {
+        let s = GetKeyState(VK_CONTROL.0 as i32);
+        s < 0
+    }
+}
+
+// ---------------------------------------------------------------- 窗口枚举
+
+fn collect_windows(ov: &mut Overlay) {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            if hwnd.0.is_null() {
+                return true.into();
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                return true.into();
+            }
+            if IsIconic(hwnd).as_bool() {
+                return true.into();
+            }
+            if GetWindowTextLengthW(hwnd) < 1 {
+                return true.into();
+            }
+            let mut rc = RECT::default();
+            let ok = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rc as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            );
+            if ok.is_err() {
+                let _ = GetWindowRect(hwnd, &mut rc);
+            }
+            if rc.right - rc.left <= 6 || rc.bottom - rc.top <= 6 {
+                return true.into();
+            }
+            let ov = &mut *(lp.0 as *mut Overlay);
+            let mut l = rc.left - ov.ox;
+            let mut t = rc.top - ov.oy;
+            let mut r = rc.right - ov.ox;
+            let mut b = rc.bottom - ov.oy;
+            if l < 0 {
+                l = 0;
+            }
+            if t < 0 {
+                t = 0;
+            }
+            if r > ov.w {
+                r = ov.w;
+            }
+            if b > ov.h {
+                b = ov.h;
+            }
+            if r > l && b > t {
+                ov.win_rects.push(Rect::new(l, t, r - l, b - t));
+                ov.win_hwnds.push(hwnd);
+            }
+            true.into()
+        }
+    }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(ov as *mut Overlay as isize));
+    }
+}
+
+impl Handler for Overlay {
+    fn proc(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NCCREATE => {
+                    self.hwnd = hwnd;
+                    LRESULT(1)
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => textedit::handle_ctl_color(wp),
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    self.paint(hwnd);
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    self.on_mouse_move(x, y);
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let _ = SetCapture(hwnd);
+                    self.on_mouse_down(x, y);
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let _ = ReleaseCapture();
+                    self.on_mouse_up(x, y);
+                    LRESULT(0)
+                }
+                WM_LBUTTONDBLCLK => {
+                    self.save_to_clipboard();
+                    LRESULT(0)
+                }
+                WM_RBUTTONDOWN => {
+                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    self.on_key(wp.0 as u16, ctrl_down());
+                    LRESULT(0)
+                }
+                WM_SETCURSOR => {
+                    if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+                        window::apply_cursor(self.cursor);
+                        return LRESULT(1);
+                    }
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                WM_TIMER => {
+                    if wp.0 == TIMER_AUTOEXIT {
+                        let _ = KillTimer(Some(hwnd), TIMER_AUTOEXIT);
+                        window::log(&format!("自动退出 首帧后 {}ms", window::elapsed_ms()));
+                        crate::win32::app::quit(0);
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_TOPMOST {
+                        let _ = KillTimer(Some(hwnd), TIMER_TOPMOST);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_HOVER {
+                        let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+                        self.hover_timer_on = false;
+                        self.canvas.hover = None;
+                        self.invalidate_all();
+                        return LRESULT(0);
+                    }
+                    LRESULT(0)
+                }
+                window::WM_APP_IDLE => {
+                    if self.win_rects.is_empty() {
+                        self.init_win_rects();
+                    }
+                    LRESULT(0)
+                }
+                window::WM_APP_INIT => {
+                    self.after_show();
+                    if let Ok(dir) = std::env::var("SC_SELFTEST") {
+                        self.selftest_script(&dir);
+                    }
+                    LRESULT(0)
+                }
+                textedit::WM_APP_TEXT_DONE => {
+                    self.commit_editor();
+                    LRESULT(0)
+                }
+                textedit::WM_APP_TEXT_RESIZE => {
+                    if lp.0 == 1 {
+                        // 文本变化 → 重新测量
+                        if let Some(ed) = self.editor.as_mut() {
+                            let old = ed.container_rect();
+                            ed.remeasure();
+                            let new = ed.container_rect();
+                            self.invalidate(old.union(&new).adjusted(-4, -4, 4, 4));
+                        }
+                    } else {
+                        let delta = wp.0 as i16 as i32;
+                        if let Some(ed) = self.editor.as_mut() {
+                            let old = ed.container_rect();
+                            let px = ed.font_px + if delta > 0 { 1.0 } else { -1.0 };
+                            ed.set_font_size(px);
+                            let new = ed.container_rect();
+                            self.invalidate(old.union(&new).adjusted(-4, -4, 4, 4));
+                        }
+                    }
+                    LRESULT(0)
+                }
+                crate::pin::WM_APP_OVERLAY_DESTROY => {
+                    crate::win32::app::destroy_later(hwnd);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    crate::win32::app::quit(exit_code::CLOSE);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+    }
+}
+
+impl Overlay {
+    /// 自检脚本（SC_SELFTEST=<目录>）：用合成事件驱动完整流程并截图，
+    /// 用于无人值守验证渲染/交互，不影响正常使用。
+    pub fn selftest_script(&mut self, dir: &str) {
+        let shot = |name: &str, ov: &mut Overlay| {
+            unsafe {
+                let _ = UpdateWindow(ov.hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some(bmp) = crate::win32::gdi::capture_screen(ov.ox, ov.oy, ov.w, ov.h) {
+                let path = format!("{}/{}.png", dir, name);
+                crate::win32::gdi::save_png(&path, &bmp, 6);
+            }
+        };
+
+        // ---- 1) 起始状态：全屏变暗 + 放大镜
+        self.on_mouse_move(self.w / 2, self.h / 2);
+        shot("01_start", self);
+
+        // ---- 2) 拖出选区 → 主工具条
+        self.on_mouse_down(300, 240);
+        self.on_mouse_move(1100, 760);
+        self.on_mouse_up(1100, 760);
+        shot("02_mask_and_bar", self);
+
+        // 点击工具条按钮（坐标从工具条自身布局取）
+        macro_rules! click_item {
+            ($name:literal) => {{
+                let pos = self.bar.as_ref().and_then(|b| {
+                    b.items
+                        .iter()
+                        .position(|i| i.name == $name)
+                        .map(|i| (b.item_center_x(i as i32, Point::new(0, 0)), b.y + b.h / 2))
+                });
+                if let Some((cx, cy)) = pos {
+                    self.on_mouse_move(cx, cy);
+                    self.on_mouse_down(cx, cy);
+                    self.on_mouse_up(cx, cy);
+                }
+            }};
+        }
+        macro_rules! toggle_sub {
+            ($idx:expr) => {{
+                if let Some(sb) = self.sub.as_mut() {
+                    if let Some(c) = sb.checks.get_mut($idx) {
+                        c.checked = !c.checked;
+                    }
+                }
+            }};
+        }
+        macro_rules! draw {
+            ($x1:expr, $y1:expr, $x2:expr, $y2:expr) => {{
+                self.on_mouse_down($x1, $y1);
+                self.on_mouse_move(($x1 + $x2) / 2, ($y1 + $y2) / 2);
+                self.on_mouse_move($x2, $y2);
+                self.on_mouse_up($x2, $y2);
+            }};
+        }
+
+        // ---- 3) 矩形工具 + 子工具条
+        click_item!("rect");
+        shot("03_sub_bar", self);
+
+        // 未填充矩形
+        draw!(340, 290, 600, 420);
+        // 填充矩形
+        toggle_sub!(0);
+        draw!(640, 290, 900, 420);
+
+        // ---- 4) 椭圆（描边）
+        click_item!("ellipse");
+        draw!(340, 460, 600, 590);
+
+        // ---- 5) 箭头
+        click_item!("arrow");
+        draw!(680, 460, 940, 590);
+
+        // ---- 6) 标号：单击即落点
+        click_item!("number");
+        self.on_mouse_down(1010, 660);
+        self.on_mouse_up(1010, 660);
+
+        // ---- 7) 自由曲线
+        click_item!("line");
+        self.on_mouse_down(340, 640);
+        for i in 1..28 {
+            let x = 340 + i * 9;
+            let y = 660 + (((i as f32) * 0.5).sin() * 18.0) as i32;
+            self.on_mouse_move(x, y);
+        }
+        self.on_mouse_up(340 + 27 * 9, 660);
+
+        // ---- 8) 矩形马赛克
+        click_item!("mosaic");
+        toggle_sub!(0);
+        draw!(660, 620, 1000, 730);
+        shot("04_all_shapes", self);
+
+        // ---- 9) 矩形橡皮擦（擦掉第一个矩形的左上角）
+        click_item!("eraser");
+        toggle_sub!(0);
+        draw!(340, 290, 430, 360);
+        shot("05_eraser", self);
+
+        // ---- 10) 撤销 / 重做
+        self.on_key(0x5A, true); // Ctrl+Z
+        shot("06_undo", self);
+        self.on_key(0x59, true); // Ctrl+Y
+        shot("07_redo", self);
+
+        // ---- 11) 文本
+        click_item!("text");
+        self.on_mouse_down(760, 640);
+        self.on_mouse_up(760, 640);
+        shot("08_text_editing", self);
+        unsafe {
+            let ed = crate::textedit::editor_hwnd();
+            if ed.0 != std::ptr::null_mut() {
+                let txt = crate::win32::gdi::wide("Rust 重写 ScreenCapture");
+                let _ = SetWindowTextW(ed, windows::core::PCWSTR(txt.as_ptr()));
+                let _ = PostMessageW(Some(self.hwnd), crate::textedit::WM_APP_TEXT_RESIZE, WPARAM(1), LPARAM(1));
+            }
+        }
+        // 模拟输入框失焦提交
+        self.commit_editor();
+        shot("09_text", self);
+
+        // ---- 12) 导出目标图
+        let img = self.canvas.target_image(&self.mask);
+        let _ = crate::win32::gdi::save_png(&format!("{}/09_target.png", dir), &img, 6);
+        crate::win32::app::quit(0);
+    }
+}
+
+impl Overlay {
+    pub fn after_show(&mut self) {
+        unsafe {
+            // 其它程序（如置顶的助手面板）可能也在 topmost 组里，
+            // 重新插入一次以确保遮罩位于该组最前。
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+            let _ = SetCapture(self.hwnd);
+            let _ = ReleaseCapture();
+            // 先把首帧画进窗口表面，再显示 → 只经历一次 DWM 合成
+            {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut rc);
+                let full = Rect::new(0, 0, rc.right.max(1), rc.bottom.max(1));
+                let hdc = GetDC(Some(self.hwnd));
+                if !hdc.is_invalid() {
+                    self.paint_dc(hdc, &full);
+                    let _ = ReleaseDC(Some(self.hwnd), hdc);
+                }
+                self.logged_first_frame = true;
+                window::log(&format!("首帧绘制完成 {}ms", window::elapsed_ms()));
+            }
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            window::log(&format!("窗口显示完成 {}ms", window::elapsed_ms()));
+
+            // 首帧后再加固一次（新窗口激活可能插到前面）
+            let _ = SetTimer(Some(self.hwnd), TIMER_TOPMOST, 160, None);
+            // 枚举窗口（窗口高亮用）比较慢，放到首帧之后再跑
+            let _ = PostMessageW(Some(self.hwnd), window::WM_APP_IDLE, WPARAM(0), LPARAM(0));
+            // 自动化测试用：定时自动退出，便于采集内存/日志
+            if let Ok(v) = std::env::var("SC_EXIT_AFTER_MS") {
+                if let Ok(ms) = v.parse::<u32>() {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_AUTOEXIT, ms.max(50), None);
+                }
+            }
+        }
+        let p = window::screen_cursor_pos();
+        self.pi_rect = self.pixel_info_rect(p.x - self.ox, p.y - self.oy);
+        self.cursor = Cursor::Cross;
+    }
+}
+
+

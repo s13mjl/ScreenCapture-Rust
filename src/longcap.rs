@@ -1,0 +1,954 @@
+//! 长截图 / 滚动截图（对应 Win/WinLong.cpp + LongCapFuncs.h + WinLongTip.cpp）
+//!
+//! 分层窗口（UpdateLayeredWindow）保证选区下方是"实时的桌面"，
+//! 目标窗口滚动时用户能实时看到。
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::exit_code;
+use crate::geom::{Point, Rect, RectF};
+use crate::lang::t;
+use crate::ui::MainBar;
+use crate::util;
+use crate::win32::gdi::Bitmap;
+use crate::win32::gfx::{self, Graphics, Pen};
+use crate::win32::window::{self, scale, Cursor, Handler, Window};
+
+const ST_START: i32 = 0;
+const ST_TOOL: i32 = 2;
+const ST_CAPLONG: i32 = 11;
+
+const TIMER_STEP: usize = 10;
+const TIMER_TOP: usize = 9;
+
+pub struct LongCap {
+    hwnd: HWND,
+    ox: i32,
+    oy: i32,
+    w: i32,
+    h: i32,
+    /// 推送给分层窗口的 ARGB 缓冲（预乘）
+    surface: Bitmap,
+    mask: Rect,
+    win_rects: Vec<Rect>,
+    state: i32,
+    bar: Option<MainBar>,
+    cursor: Cursor,
+    pos_press: Point,
+    mouse_state: u32,
+    tip_visible: bool,
+    dragging: bool,
+
+    // 抓取过程
+    img_result: Option<Bitmap>,
+    img1: Option<Bitmap>,
+    area_x: i32,
+    area_y: i32,
+    area_w: i32,
+    area_h: i32,
+    target_hwnd: HWND,
+    dismiss_time: i32,
+    first_check: bool,
+    start_y: i32,
+    start_x: i32,
+    end_x: i32,
+    cap_started: bool,
+}
+
+pub fn create() -> Option<HWND> {
+    window::log("longcap::create 开始");
+    let vr = window::virtual_screen();
+    let w = vr.right - vr.left;
+    let h = vr.bottom - vr.top;
+    let mut surface = Bitmap::new(w, h);
+    surface.fill(0);
+
+    let ov = LongCap {
+        hwnd: HWND::default(),
+        ox: vr.left,
+        oy: vr.top,
+        w,
+        h,
+        surface,
+        mask: Rect::ZERO,
+        win_rects: Vec::new(),
+        state: ST_START,
+        bar: None,
+        cursor: Cursor::Cross,
+        pos_press: Point::new(0, 0),
+        mouse_state: 0,
+        tip_visible: false,
+        dragging: false,
+        img_result: None,
+        img1: None,
+        area_x: 0,
+        area_y: 0,
+        area_w: 0,
+        area_h: 0,
+        target_hwnd: HWND::default(),
+        dismiss_time: 0,
+        first_check: true,
+        start_y: -1,
+        start_x: 999999,
+        end_x: -1,
+        cap_started: false,
+    };
+    let hwnd = Window::create(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        WS_POPUP,
+        RECT {
+            left: vr.left,
+            top: vr.top,
+            right: vr.right,
+            bottom: vr.bottom,
+        },
+        None,
+        Box::new(ov),
+        windows::core::w!("ScreenCaptureLong"),
+    );
+    if hwnd.is_invalid() {
+        return None;
+    }
+    window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{}", hwnd.0, w, h));
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
+    }
+    Some(hwnd)
+}
+
+impl LongCap {
+    fn invalidate_all(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn paint(&mut self) {
+        let s = scale();
+        // 1) 清空
+        self.surface.fill(0);
+        // 2) 选区外变暗
+        let m = self.mask;
+        if m.is_empty() {
+            self.surface_fill(0, 0, self.w, self.h, gfx::argb(120, 0, 0, 0));
+        } else {
+            // 上
+            self.surface_fill(0, 0, self.w, m.y, gfx::argb(120, 0, 0, 0));
+            // 下
+            self.surface_fill(0, m.y + m.h, self.w, self.h - (m.y + m.h), gfx::argb(120, 0, 0, 0));
+            // 左
+            self.surface_fill(0, m.y, m.x, m.h, gfx::argb(120, 0, 0, 0));
+            // 右
+            self.surface_fill(m.x + m.w, m.y, self.w - (m.x + m.w), m.h, gfx::argb(120, 0, 0, 0));
+        }
+
+        {
+            let g = Graphics::from_bitmap(&self.surface);
+            g.set_source_copy(false);
+            if !m.is_empty() {
+                let pen = Pen::new(0xFF16_76FF, 1.5 * s);
+                g.draw_rect_i(&pen, &m);
+                // 尺寸文字
+                let text = format!(
+                    "X:{} Y:{} R:{} B:{} W:{} H:{}",
+                    m.x, m.y, m.right(), m.bottom(), m.w, m.h
+                );
+                let font = gfx::text_font(10.0 * s, false, false);
+                let (tw, _) = gfx::measure_text(&text, &font, true);
+                let r = if m.y - (25.0 * s) as i32 >= 0 {
+                    Rect::new(m.x, m.y - (25.0 * s) as i32, tw as i32 + (14.0 * s) as i32, (22.0 * s) as i32)
+                } else {
+                    Rect::new(m.x + (2.0 * s) as i32, m.y + (2.0 * s) as i32, tw as i32 + (14.0 * s) as i32, (22.0 * s) as i32)
+                };
+                g.fill_rect(gfx::argb(120, 0, 0, 0), &r);
+                let p2 = Pen::new(0xFFFF_FFFF, 1.0 * s);
+                g.draw_rect_i(&p2, &r);
+                g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+            }
+
+            // 结果缩略图
+            if self.bar.is_some() {
+                if let Some(res) = self.img_result.as_ref() {
+                    let bar = self.bar.as_ref().unwrap();
+                    let small_w = bar.w as f32;
+                    let scale_val = res.w as f32 / small_w;
+                    let small_h = (res.h as f32 / scale_val) as i32;
+                    let dst = Rect::new(bar.x, bar.y - small_h - 1, small_w as i32, small_h);
+                    g.draw_image(
+                        res,
+                        &dst,
+                        &Rect::new(0, 0, res.w, res.h),
+                    );
+                }
+            }
+
+            // 提示文字
+            let text_opt = if self.dismiss_time > 2 {
+                Some(t(crate::app::lang(), "reachBottom"))
+            } else if self.img_result.as_ref().map(|r| r.h > 20000).unwrap_or(false) {
+                Some(t(crate::app::lang(), "tooLong"))
+            } else {
+                None
+            };
+            if let Some(text) = text_opt {
+                let font = gfx::text_font(13.0 * s, false, false);
+                let (tw, _) = gfx::measure_text(text, &font, true);
+                let w = tw as i32 + (16.0 * s) as i32;
+                let cx = m.center().x;
+                let by = m.bottom();
+                let r = Rect::new(cx - w / 2, by - (36.0 * s) as i32, w, (30.0 * s) as i32);
+                g.fill_rect(gfx::argb(180, 0, 0, 0), &r);
+                let p2 = Pen::new(0xFFFF_FFFF, 1.0 * s);
+                g.draw_rect_i(&p2, &r);
+                g.draw_text(text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+            }
+
+            // "开始" 圆形提示
+            if self.tip_visible {
+                let p = window::screen_cursor_pos();
+                let cx = p.x - self.ox;
+                let cy = p.y - self.oy;
+                let d = (60.0 * s) as i32;
+                g.fill_ellipse(
+                    gfx::argb(120, 0, 0, 0),
+                    &RectF::new((cx - d / 2) as f32, (cy - d / 2) as f32, d as f32, d as f32),
+                );
+                let font = gfx::text_font(16.0 * s, false, false);
+                g.draw_text(
+                    t(crate::app::lang(), "start"),
+                    &font,
+                    0xFFFF_FFFF,
+                    &RectF::new(
+                        (cx - d / 2) as f32,
+                        (cy - d / 2) as f32,
+                        d as f32,
+                        d as f32,
+                    ),
+                    1,
+                    1,
+                    true,
+                );
+            }
+
+            if let Some(bar) = self.bar.as_ref() {
+                bar.paint(&g, Point::new(0, 0));
+            }
+        }
+
+        // 推送到分层窗口（DIB 直接作为表面，无需再分配兼容位图）
+        unsafe {
+            let mut size = SIZE {
+                cx: self.w,
+                cy: self.h,
+            };
+            let mut src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let r = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                None,
+                Some(&mut size),
+                Some(self.surface.hdc),
+                Some(&mut src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            if r.is_err() {
+                window::log(&format!("UpdateLayeredWindow 失败 {:?}", r.err()));
+            }
+        }
+    }
+
+    fn surface_fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.w);
+        let y1 = (y + h).min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let px = self.surface.pixels_mut();
+        for yy in y0..y1 {
+            let base = (yy * self.w) as usize;
+            for xx in x0..x1 {
+                px[base + xx as usize] = color;
+            }
+        }
+    }
+
+    // -------------------------------------------------------- 选区
+
+    fn mask_press(&mut self, x: i32, y: i32) {
+        self.pos_press = Point::new(x, y);
+        self.change_rect_mask(x, y);
+    }
+
+    fn mask_drag(&mut self, x: i32, y: i32) {
+        if self.state == ST_START {
+            if x == self.pos_press.x && y == self.pos_press.y {
+                return;
+            }
+            self.mask.set_coords(self.pos_press.x, self.pos_press.y, x, y);
+            self.invalidate_all();
+        } else if self.state == ST_TOOL {
+            if self.mouse_state == 0 {
+                self.move_mask_rect(x, y);
+            } else {
+                self.change_rect_mask(x, y);
+            }
+            self.invalidate_all();
+        }
+    }
+
+    fn mask_move(&mut self, x: i32, y: i32) {
+        if self.state == ST_START {
+            for r in &self.win_rects {
+                if r.contains(Point::new(x, y)) {
+                    if self.mask == *r {
+                        return;
+                    }
+                    self.mask = *r;
+                    self.invalidate_all();
+                    return;
+                }
+            }
+        } else if self.state <= ST_TOOL {
+            self.change_mouse_state(x, y);
+        }
+    }
+
+    fn move_mask_rect(&mut self, x: i32, y: i32) {
+        let span = Point::new(x - self.pos_press.x, y - self.pos_press.y);
+        self.pos_press = Point::new(x, y);
+        let mut tx = self.mask.x + span.x;
+        let mut ty = self.mask.y + span.y;
+        if tx < 0 {
+            tx = 0;
+        }
+        if ty < 0 {
+            ty = 0;
+        }
+        if tx + self.mask.w > self.w {
+            tx = self.w - self.mask.w;
+        }
+        if ty + self.mask.h > self.h {
+            ty = self.h - self.mask.h;
+        }
+        self.mask.x = tx;
+        self.mask.y = ty;
+    }
+
+    fn change_rect_mask(&mut self, x: i32, y: i32) {
+        match self.mouse_state {
+            1 => self.mask.set_coords(x, y, self.mask.right(), self.mask.bottom()),
+            2 => self.mask.set_coords(self.mask.x, y, self.mask.right(), self.mask.bottom()),
+            3 => self.mask.set_coords(self.mask.x, y, x, self.mask.bottom()),
+            4 => self.mask.set_coords(self.mask.x, self.mask.y, x, self.mask.bottom()),
+            5 => self.mask.set_coords(self.mask.x, self.mask.y, x, y),
+            6 => self.mask.set_coords(self.mask.x, self.mask.y, self.mask.right(), y),
+            7 => self.mask.set_coords(x, self.mask.y, self.mask.right(), y),
+            8 => self.mask.set_coords(x, self.mask.y, self.mask.right(), self.mask.bottom()),
+            _ => {}
+        }
+    }
+
+    fn change_mouse_state(&mut self, x: i32, y: i32) {
+        let l = self.mask.left();
+        let t = self.mask.top();
+        let r = self.mask.right();
+        let b = self.mask.bottom();
+        let (cur, st) = if x > l + 1 && y > t + 1 && x < r - 1 && y < b - 1 {
+            (Cursor::SizeAll, 0)
+        } else if x <= l && y <= t {
+            (Cursor::SizeFDiag, 1)
+        } else if x >= l && x <= r && y <= t {
+            (Cursor::SizeVer, 2)
+        } else if x >= r && y <= t {
+            (Cursor::SizeBDiag, 3)
+        } else if x >= r && y >= t && y <= b {
+            (Cursor::SizeHor, 4)
+        } else if x >= r && y >= b {
+            (Cursor::SizeFDiag, 5)
+        } else if x >= l && x <= r && y >= b {
+            (Cursor::SizeVer, 6)
+        } else if x <= l && y >= b {
+            (Cursor::SizeBDiag, 7)
+        } else {
+            (Cursor::SizeHor, 8)
+        };
+        self.mouse_state = st;
+        self.cursor = cur;
+    }
+
+    fn init_win_rects(&mut self) {
+        self.win_rects.clear();
+        unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    return true.into();
+                }
+                if GetWindowTextLengthW(hwnd) < 1 {
+                    return true.into();
+                }
+                let mut rc = RECT::default();
+                let ok = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rc as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<RECT>() as u32,
+                );
+                if ok.is_err() {
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                }
+                if rc.right - rc.left <= 6 || rc.bottom - rc.top <= 6 {
+                    return true.into();
+                }
+                let ov = &mut *(lp.0 as *mut LongCap);
+                let l = (rc.left - ov.ox).max(0);
+                let t = (rc.top - ov.oy).max(0);
+                let r = (rc.right - ov.ox).min(ov.w);
+                let b = (rc.bottom - ov.oy).min(ov.h);
+                if r > l && b > t {
+                    ov.win_rects.push(Rect::new(l, t, r - l, b - t));
+                }
+                true.into()
+            }
+        }
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(self as *mut LongCap as isize));
+        }
+    }
+
+    // -------------------------------------------------------- 抓取
+
+    fn init_tool(&mut self) {
+        if self.bar.is_some() {
+            return;
+        }
+        let mut bar = MainBar::new_long();
+        let s = scale();
+        let br = self.mask.bottom_right();
+        let bw = bar.w;
+        let bh = bar.h;
+        let sx = br.x + self.ox + (4.0 * s) as i32;
+        let sy = br.y + self.oy - bh;
+        if window::screen_at(sx + bw, sy).is_some() {
+            bar.x = br.x + (4.0 * s) as i32;
+        } else {
+            bar.x = self.mask.left() - bw - (4.0 * s) as i32;
+        }
+        bar.y = br.y - bh + (0.0 * s) as i32;
+        self.bar = Some(bar);
+    }
+
+    fn init_area(&mut self) {
+        let tl = self.mask.top_left();
+        let br = self.mask.bottom_right();
+        self.area_x = tl.x + self.ox + 2;
+        self.area_y = tl.y + self.oy + 2;
+        self.area_w = (br.x - tl.x - 2).max(1);
+        self.area_h = (br.y - tl.y - 2).max(1);
+    }
+
+    fn start_cap(&mut self) {
+        // 先让选区完全透明并推送到屏幕，否则像素对比不一致
+        self.surface_fill(
+            self.mask.x,
+            self.mask.y,
+            self.mask.w,
+            self.mask.h,
+            0,
+        );
+        self.paint();
+        self.cap_started = true;
+
+        self.init_area();
+        self.img1 = crate::win32::gdi::capture_screen(
+            self.area_x,
+            self.area_y,
+            self.area_w,
+            self.area_h,
+        );
+        self.img_result = self.img1.as_ref().map(|b| b.clone_bitmap());
+
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            self.target_hwnd = WindowFromPoint(pt);
+            let _ = SetTimer(Some(self.hwnd), TIMER_STEP, 360, None);
+            let _ = SetCursorPos(pt.x + 1, pt.y + 1);
+        }
+        self.invalidate_all();
+    }
+
+    fn stop_cap(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
+        }
+        self.invalidate_all();
+    }
+
+    fn timer_func(&mut self) {
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let hwnd = WindowFromPoint(pt);
+            if hwnd != self.target_hwnd {
+                return;
+            }
+            let mut input = INPUT {
+                r#type: INPUT_MOUSE,
+                ..Default::default()
+            };
+            input.Anonymous.mi = MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: (0u32).wrapping_sub(WHEEL_DELTA),
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+        // 等滚动完成再截图
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_STEP + 1, 88, None);
+            let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
+        }
+    }
+
+    fn cap_step(&mut self) {
+        let Some(img1) = self.img1.as_ref() else {
+            return;
+        };
+        let Some(img2) =
+            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h)
+        else {
+            return;
+        };
+        if self.first_check {
+            self.first_check = false;
+            let mut first_y = -1;
+            let mut min_x = i32::MAX;
+            let mut max_x = -1;
+            let p1 = img1.pixels();
+            let p2 = img2.pixels();
+            let w = img1.w;
+            for y in 0..img1.h {
+                let row = (y * w) as usize;
+                for x in 0..w {
+                    if p1[row + x as usize] != p2[row + x as usize] {
+                        if first_y == -1 {
+                            first_y = y;
+                        }
+                        if x < min_x {
+                            min_x = x;
+                        }
+                        if x > max_x {
+                            max_x = x;
+                        }
+                    }
+                }
+            }
+            if first_y == -1 || max_x < 0 {
+                return;
+            }
+            self.start_y = first_y;
+            self.start_x = min_x;
+            self.end_x = max_x;
+        }
+        let sy = self.start_y.max(0) as u32;
+        let sx = self.start_x.max(0) as u32;
+        let sw = ((self.end_x - self.start_x + 1).max(1)) as u32;
+        let strip_h = 160.min(img2.h - self.start_y).max(1) as u32;
+
+        // img11: img1 从 start_y 到底；img22: img2 的 start_y 起 160 行
+        let (g1, g2) = match (
+            grayscale_region(img1, sx, sy, sw, (img1.h - self.start_y) as u32),
+            grayscale_region(&img2, sx, sy, sw, strip_h),
+        ) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return,
+        };
+        let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
+        if y == 0 {
+            self.dismiss_time += 1;
+            if self.dismiss_time > 2 {
+                self.stop_cap();
+            }
+            return;
+        }
+        let result = self.img_result.as_ref().unwrap();
+        let paint_start = result.h - (img1.h - y - self.start_y);
+        let new_h = paint_start + (img2.h - self.start_y);
+        let new_img = Bitmap::new(result.w, new_h);
+        result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
+        // 新抓取的底部
+        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
+        img2.blit_to(new_img.hdc, 0, paint_start, &src);
+        self.img1 = Some(img2);
+        self.img_result = Some(new_img);
+        if self.img_result.as_ref().unwrap().h > 20000 {
+            self.stop_cap();
+        }
+        self.invalidate_all();
+    }
+
+    fn save_clipboard(&mut self) {
+        if let Some(img) = self.img_result.as_ref() {
+            util::img_to_clipboard(img);
+            crate::win32::app::quit(exit_code::CLIPBOARD);
+        }
+    }
+
+    fn save_file(&mut self) {
+        if let Some(img) = self.img_result.as_ref() {
+            if util::save_to_file(img) {
+                crate::win32::app::quit(exit_code::SAVE_FILE);
+            }
+        }
+    }
+
+    fn pin(&mut self) {
+        let Some(img) = self.img_result.as_ref() else {
+            return;
+        };
+        let pm = window::primary_monitor();
+        let iw = img.w;
+        let ih = img.h;
+        let x = pm.work.left + (pm.work.right - pm.work.left - iw) / 2;
+        let y = pm.work.top + (pm.work.bottom - pm.work.top - ih) / 2;
+        crate::pin::create(Point::new(x, y), img.clone_bitmap());
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), crate::pin::WM_APP_OVERLAY_DESTROY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn grayscale_region(
+    bmp: &Bitmap,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    if x >= bmp.w as u32 || y >= bmp.h as u32 {
+        return None;
+    }
+    let w = w.min(bmp.w as u32 - x);
+    let h = h.min(bmp.h as u32 - y);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; (w * h) as usize];
+    let px = bmp.pixels();
+    for row in 0..h {
+        let src = ((y + row) * bmp.w as u32 + x) as usize;
+        let dst = (row * w) as usize;
+        for col in 0..w as usize {
+            let p = px[src + col];
+            let r = (p >> 16) & 0xFF;
+            let g = (p >> 8) & 0xFF;
+            let b = p & 0xFF;
+            out[dst + col] = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// 在 g1 中找出与 g2 最相似的起始行（SSD 最小），多线程
+fn find_most_similar(g1: &[u8], w: i32, g2: &[u8], _w2: i32, block_h: i32) -> i32 {
+    let h1 = (g1.len() as i32) / w;
+    let search = h1 - block_h + 1;
+    if search <= 0 {
+        return 0;
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+    let chunk = (search as usize + threads - 1) / threads;
+    let w_usize = w as usize;
+    let bh = block_h as usize;
+
+    let mut results: Vec<(i32, u64)> = Vec::new();
+    std::thread::scope(|sc| {
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let start = (t * chunk) as i32;
+            if start >= search {
+                break;
+            }
+            let end = ((start as usize + chunk).min(search as usize)) as i32;
+            let g1r = &g1;
+            let g2r = &g2;
+            handles.push(sc.spawn(move || {
+                let mut best_y = start;
+                let mut best = u64::MAX;
+                for y in start..end {
+                    let mut err: u64 = 0;
+                    let base = y as usize * w_usize;
+                    for row in 0..bh {
+                        let r1 = base + row * w_usize;
+                        let r2 = row * w_usize;
+                        let a = &g1r[r1..r1 + w_usize];
+                        let b = &g2r[r2..r2 + w_usize];
+                        for i in 0..w_usize {
+                            let d = a[i] as i32 - b[i] as i32;
+                            err += (d * d) as u64;
+                        }
+                        if err > best {
+                            break;
+                        }
+                    }
+                    if err < best {
+                        best = err;
+                        best_y = y;
+                    }
+                }
+                (best_y, best)
+            }));
+        }
+        for h in handles {
+            if let Ok(r) = h.join() {
+                results.push(r);
+            }
+        }
+    });
+    results
+        .into_iter()
+        .min_by_key(|(_, e)| *e)
+        .map(|(y, _)| y)
+        .unwrap_or(0)
+}
+
+impl Handler for LongCap {
+    fn proc(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NCCREATE => {
+                    self.hwnd = hwnd;
+                    LRESULT(1)
+                }
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                    let _ = ValidateRect(Some(hwnd), None);
+                    self.paint();
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if self.dragging {
+                        if self.state <= ST_TOOL {
+                            self.mask_drag(x, y);
+                        }
+                        return LRESULT(0);
+                    }
+                    if self.state == ST_CAPLONG && !self.cap_started {
+                        // "开始" 提示跟随鼠标
+                        let inside = self.mask.contains(Point::new(x, y));
+                        if inside != self.tip_visible {
+                            self.tip_visible = inside;
+                            self.cursor = if inside {
+                                Cursor::Blank
+                            } else {
+                                Cursor::Arrow
+                            };
+                            self.invalidate_all();
+                        }
+                        if inside {
+                            self.invalidate_all();
+                        }
+                        return LRESULT(0);
+                    }
+                    if self.state <= ST_TOOL {
+                        self.mask_move(x, y);
+                        window::apply_cursor(self.cursor);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if self.bar.is_some() {
+                        if let Some(idx) = self
+                            .bar
+                            .as_ref()
+                            .map(|b| b.item_at(x, y, Point::new(0, 0)))
+                        {
+                            if idx >= 0 {
+                                let name = self.bar.as_ref().unwrap().items[idx as usize].name;
+                                match name {
+                                    "clipboard" => self.save_clipboard(),
+                                    "save" => self.save_file(),
+                                    "pin" => self.pin(),
+                                    "close" => crate::win32::app::quit(exit_code::CLOSE),
+                                    _ => {}
+                                }
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                    if self.state < ST_CAPLONG {
+                        self.dragging = true;
+                        let _ = SetCapture(hwnd);
+                        self.mask_press(x, y);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let _ = ReleaseCapture();
+                    self.dragging = false;
+                    if self.state < ST_CAPLONG {
+                        self.mask = self.mask.normalized();
+                        self.state = ST_CAPLONG;
+                        self.tip_visible = true;
+                        self.invalidate_all();
+                    } else if !self.cap_started {
+                        self.tip_visible = false;
+                        self.cursor = Cursor::Arrow;
+                        self.init_tool();
+                        self.start_cap();
+                    }
+                    LRESULT(0)
+                }
+                WM_RBUTTONDOWN => {
+                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    if wp.0 as u16 == VK_ESCAPE.0 {
+                        crate::win32::app::quit(exit_code::ESC);
+                    }
+                    LRESULT(0)
+                }
+                WM_SETCURSOR => {
+                    if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+                        window::apply_cursor(self.cursor);
+                        return LRESULT(1);
+                    }
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+                window::WM_APP_INIT => {
+                    window::log("longcap WM_APP_INIT");
+                    self.init_win_rects();
+                    // 分层窗口：先写入内容，再显示
+                    self.paint();
+                    {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(Some(hwnd));
+                        // 稍后再抢一次最前（其它置顶窗口可能在激活时插到前面）
+                        let _ = SetTimer(Some(hwnd), TIMER_TOP, 120, None);
+                    }
+                    // 开发用：导出分层表面，便于离线核对合成结果
+                    if let Ok(path) = std::env::var("SC_LONG_SHOT") {
+                        let _ = crate::win32::gdi::save_png(&path, &self.surface, 6);
+                    }
+                    window::log("longcap 首次 paint 完成");
+                    window::flush_log();
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                    LRESULT(0)
+                }
+                WM_TIMER => {
+                    if wp.0 == TIMER_TOP {
+                        let _ = KillTimer(Some(hwnd), TIMER_TOP);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_STEP {
+                        self.timer_func();
+                    } else if wp.0 == TIMER_STEP + 1 {
+                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
+                        let _ = SetTimer(Some(hwnd), TIMER_STEP, 360, None);
+                        self.cap_step();
+                    }
+                    LRESULT(0)
+                }
+                crate::pin::WM_APP_OVERLAY_DESTROY => {
+                    crate::win32::app::destroy_later(hwnd);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    crate::win32::app::quit(exit_code::CLOSE);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+    }
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::find_most_similar;
+
+    /// 生成可复现的花纹，避免相邻行相似导致误匹配
+    fn pattern(w: usize, h: usize) -> Vec<u8> {
+        let mut v = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                v[y * w + x] = ((x * 7 + y * 13 + (x * y) % 97 + y * y / 3) % 251) as u8;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn finds_known_scroll_offset() {
+        let (w, h, block) = (64usize, 600usize, 160usize);
+        for off in [0usize, 1, 37, 123, 440] {
+            let g1 = pattern(w, h);
+            let mut g2 = vec![0u8; w * block];
+            for r in 0..block {
+                g2[r * w..(r + 1) * w].copy_from_slice(&g1[(off + r) * w..(off + r + 1) * w]);
+            }
+            let got = find_most_similar(&g1, w as i32, &g2, w as i32, block as i32);
+            assert_eq!(got, off as i32, "offset {off} 未正确匹配");
+        }
+    }
+
+    #[test]
+    fn identical_block_matches_at_zero() {
+        let (w, h, block) = (32usize, 300usize, 160usize);
+        let g1 = pattern(w, h);
+        let g2 = g1[0..w * block].to_vec();
+        assert_eq!(find_most_similar(&g1, w as i32, &g2, w as i32, block as i32), 0);
+    }
+}

@@ -1,0 +1,95 @@
+# 移植映射表（C++ / Qt → Rust）
+
+原项目 `ScreenCapture-origin/`：5711 行 C++/Qt（不含文档与资源）。
+下表按文件给出对应关系与移植要点，便于逐行对照审查。
+
+## App/
+
+| 原文件 | 行数 | 新位置 | 要点 |
+| --- | ---: | --- | --- |
+| `App/App.cpp` | 394 | `src/cli.rs` + `src/app.rs` | 参数解析（`--key:value`、去引号、key 小写）、`--cap`/`--pin` 分发、错误码 10、`AttachConsole` + "Hello ScreenCapture" |
+| `App/App.h` | 28 | `src/app.rs` | `Cmd`（lang/tools/comp/path/customCap）用 `OnceLock` 全局只读 |
+| `App/Lang.cpp` | 119 | `src/lang.rs` | 词条改为 `match`，零分配、无哈希表 |
+| `App/Util.cpp` | 196 | `src/util.rs` + `src/win32/gdi.rs` | 抓屏/剪贴板/取色/保存/缩放/PNG |
+| `App/Util.h` | 20 | 同上 | — |
+| `App/State.h` | 19 | `src/overlay.rs` / `src/shapes.rs` | `State` = 0..12 常量（start/mask/tool/rect…capLong/noState） |
+| `App/Res.rc` | — | 无（`assets/logo.ico` + 代码加载） | 图标用 `CreateIconFromResourceEx` 从 ico 直接构造，免资源编译器 |
+| `App/Res.h` / `res.qrc` | — | 无 | 图标字体 `assets/iconfont.ttf` 用 `include_bytes!` 内嵌，GDI+ `PrivateFontCollection` 加载 |
+
+## Win/
+
+| 原文件 | 行数 | 新位置 | 要点 |
+| --- | ---: | --- | --- |
+| `Win/WinBase.cpp` | 100 | `src/overlay.rs`（`save_to_*` / `on_key`） | 快捷键、双击复制、右键退出 |
+| `Win/WinFull.cpp` | 155 | `src/overlay.rs` | 全屏遮罩、选区状态机、`confirmPos` 工具条定位 |
+| `Win/CutMask.cpp` | 257 | `src/overlay.rs`（`mask_*` / `change_mouse_state`） | 窗口枚举高亮、八向缩放、整体拖动与边界钳制、遮罩绘制 |
+| `Win/PixelInfo.cpp` | 99 | `src/overlay.rs`（`paint_pixel_info`） | 放大镜改为遮罩内绘制（不建窗口），5× 放大 + 十字准星 + 四行信息 |
+| `Win/Canvas.cpp` | 344 | `src/canvas.rs` | 图形层懒分配、撤销/重做、`removeShapeFromBoard`、`paintShapeOnBoard`、800ms 控制点自动隐藏 |
+| `Win/WinPin.cpp` | 195 | `src/pin.rs` | 钉图、滚轮 0.06 步进缩放、拖动、工具条、`Scale:` 提示 |
+| `Win/WinPinBtns.cpp` | 96 | `src/pin.rs` | 右上角"重置工具/关闭"两个按钮 |
+| `Win/WinLong.cpp` | 287 | `src/longcap.rs` | 分层窗口、选区、滚轮驱动、拼图 |
+| `Win/LongCapFuncs.h` | 43 | `src/longcap.rs`（`find_most_similar`） | 灰度 + SSD 模板匹配，`std::thread::scope` 多线程（原版 QtConcurrent） |
+| `Win/WinLongTip.cpp` | 54 | `src/longcap.rs`（`tip_visible`） | "开始"圆形提示改为遮罩内绘制 |
+
+## Shape/
+
+| 原文件 | 行数 | 新位置 | 要点 |
+| --- | ---: | --- | --- |
+| `Shape/ShapeBase.cpp/h` | 28 | `src/shapes.rs`（`Shape` 公共字段） | 控制点数组 `Vec<Rect>` |
+| `Shape/ShapeState.h` | 17 | `src/shapes.rs`（`ST_*`） | temp/ready/undo/sizing0-7/moving = 0..11 |
+| `Shape/ShapeRectBase.cpp` | 193 | `src/shapes.rs`（rect family 分支） | 8 控制点、8 种 sizing 拖拽、Shift 正方、描边环形命中判定 |
+| `Shape/ShapeRect.cpp` | 30 | `src/shapes.rs::paint_rect_family` | 填充/描边 |
+| `Shape/ShapeEllipse.cpp` | 56 | `src/shapes.rs::paint_ellipse` + `mouse_on_shape` | 椭圆方程命中判定 |
+| `Shape/ShapeArrow.cpp` | 156 | `src/shapes.rs`（arrow 分支） | 原版 `QTransform::rotate(-angle)` → 直接用单位向量 + 法向量构造 7 点多边形 |
+| `Shape/ShapeNumber.cpp` | 176 | `src/shapes.rs`（number 分支） | Qt 逆时针角度 → GDI+ 顺时针取负（`arc(-12, -338)`）；标号自增与撤销回退 |
+| `Shape/ShapeLineBase.cpp` | 158 | `src/shapes.rs`（line family 分支） | 自由曲线/直线/首端点反向拼接；描边轮廓用 `GdipWidenPath` |
+| `Shape/ShapeLine.cpp` | 37 | `src/shapes.rs::paint_line` | 半透明（alpha 128） |
+| `Shape/ShapeText.cpp` | 97 | `src/shapes.rs::paint_text` + `src/textedit.rs` | 提交后用 `DrawString`（左对齐、垂直居中、不换行） |
+| `Shape/ShapeTextContainer.cpp` | 87 | `src/textedit.rs` | 容器 3px 内边距、随文本自适应尺寸、可拖动 |
+| `Shape/ShapeTextInput.cpp` | 81 | `src/textedit.rs` | 原生 EDIT + 分层抠色键（视觉透明）；滚轮改字号；失焦提交 |
+| `Shape/ShapeMosaicRect.cpp` | 74 | `src/shapes.rs` + `src/win32/gfx.rs::BlockMap` | 不生成全屏马赛克图，只保留块颜色表 |
+| `Shape/ShapeMosaicLine.cpp` | 162 | `src/shapes.rs::paint_mosaic_line` | 用描边轮廓做裁剪区，块填充只覆盖笔迹 |
+| `Shape/ShapeEraserRect.cpp` | 49 | `src/shapes.rs`（eraser 分支） | `CompositingModeSourceCopy` + 透明色擦除 |
+| `Shape/ShapeEraserLine.cpp` | 38 | `src/shapes.rs`（eraser 分支） | 同上，先 `widened()` 得到笔迹轮廓 |
+
+## Tool/
+
+| 原文件 | 行数 | 新位置 | 要点 |
+| --- | ---: | --- | --- |
+| `Tool/ToolBase.cpp` | 54 | `src/ui.rs`（`MainBar` 窗口标志） | 不建窗口，改为命中测试 |
+| `Tool/ToolMain.cpp` | 279 | `src/ui.rs::MainBar` + `src/overlay.rs::on_bar_click` | 按钮表、分隔线（`4+8*32`/`4+10*32`）、`--tool` 自定义、`confirmPos` 三段落位 |
+| `Tool/ToolSub.cpp` | 151 | `src/ui.rs::SubBar` | 8 种工具的子工具条布局（宽度/控件序列与原生一致）、指向按钮的小三角 |
+| `Tool/ToolLong.cpp` | 104 | `src/ui.rs::MainBar::new_long` | 长截图的 4 按钮白底工具条 |
+| `Tool/BtnBase.cpp` | 39 | `src/ui.rs`（hover + tooltip） | 悬停高亮 + 气泡提示 |
+| `Tool/Btn.cpp` | 73 | `src/ui.rs::MainBar::paint` | 白底/悬停 `#E4EEFF`/禁用 `#B4B4B4`、圆角 6 |
+| `Tool/BtnCheck.cpp` | 63 | 同上 | 选中 `#0958D9` 图标色 |
+| `Tool/StrokeCtrl.cpp` | 102 | `src/ui.rs::Slider` | 84×28、圆头 8px、滚轮 ±1、拖动取值、气泡显示数值 |
+| `Tool/ColorCtrl.cpp` | 100 | `src/ui.rs::ColorPicker` | 8 色 `#CF1322 #D48806 #389E0D #13C2C2 #0958D9 #722ED1 #EB2F96 #000000`、26px 单元 |
+
+## 资源
+
+| 原文件 | 新位置 |
+| --- | --- |
+| `Res/iconfont.ttf` | `assets/iconfont.ttf`（内嵌） |
+| `Res/logo.ico` | `assets/logo.ico`（内嵌，代码解析） |
+
+---
+
+## 移植时踩到的坑（供后续维护）
+
+1. **`BeginPaint` 会先验证更新区**，之后 `GetUpdateRect` 返回空；必须用 `ps.rcPaint`。
+2. **Rust 的 `match` 对未解析的大写标识符会当作"新变量绑定"**（只给 `non_snake_case` 警告），
+   等于静默吞掉所有消息。`WM_MOUSELEAVE` 在 windows-rs 中没有对应常量，必须自定义；
+   自定义消息要写全限定路径。
+3. **QRect 与 QRectF 的 `right()/bottom()` 语义不同**（闭区间 vs 开区间），
+   直接影响取景框尺寸显示与抓屏宽高，必须分别实现。
+4. **Qt 的 `rotate(θ)` 与 GDI+ `RotateMatrix(θ)` 方向一致（屏幕顺时针）**，
+   但 Qt 的 `arcTo` 角度是数学逆时针，GDI+ `AddPathArc` 是顺时针 → 角度要取负。
+5. **GDI+ 的 `GraphicsPath` 没有 MoveTo**：连续折线用 `AddPathLine2` 一次性加入；
+   需要"从当前点连线"时用 `GdipGetPathLastPoint`。
+6. **png 0.18 的 `write_image_data` 要求整幅图数据**；逐行写要用 `into_stream_writer()`。
+7. **`UpdateLayeredWindow` 可以直接用 32bpp DIB section 的 HDC**，不必再分配兼容位图。
+8. **`GdipWidenPath` 会原地修改路径**，做"描边轮廓"前必须 `GdipClonePath`。
+9. **`0x02A3`（WM_MOUSELEAVE）不在 windows-rs 常量里**，`TrackMouseEvent` + 原始消息号可用。
+10. **原生 EDIT 作为顶层窗口时 `WM_CTLCOLOREDIT` 发给 owner**，
+    因此遮罩/钉图窗口需要转交 `textedit::handle_ctl_color`；返回的画刷必须长期存活（缓存）。
