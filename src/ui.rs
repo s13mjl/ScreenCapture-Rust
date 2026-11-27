@@ -930,7 +930,7 @@ impl Tooltip {
                     bottom: 10,
                 },
                 None,
-                Box::new(TooltipWnd),
+                Box::new(TooltipWnd { back: None }),
                 windows::core::w!("tip"),
             );
             TOOLTIP_HWND = h;
@@ -944,6 +944,7 @@ impl Tooltip {
         }
         let hwnd = Self::ensure();
         unsafe {
+            let changed = (*std::ptr::addr_of!(TIP_TEXT)).as_deref() != Some(text);
             TIP_TEXT = Some(text.to_string());
             let s = scale();
             let (tw, th) = gfx::measure_text(text, &gfx::text_font(12.0 * s, false, false), true);
@@ -958,7 +959,10 @@ impl Tooltip {
                 hpx,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            // 文字没变（例如滑块拖动但数值没变）就只移动窗口、不重绘，避免闪
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
     }
 
@@ -968,6 +972,7 @@ impl Tooltip {
         }
         let hwnd = Self::ensure();
         unsafe {
+            let changed = (*std::ptr::addr_of!(TIP_TEXT)).as_deref() != Some(text);
             TIP_TEXT = Some(text.to_string());
             let s = scale();
             let (tw, th) = gfx::measure_text(text, &gfx::text_font(12.0 * s, false, false), true);
@@ -982,7 +987,9 @@ impl Tooltip {
                 hpx,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
     }
 
@@ -995,7 +1002,9 @@ impl Tooltip {
     }
 }
 
-struct TooltipWnd;
+struct TooltipWnd {
+    back: Option<crate::win32::gdi::Bitmap>,
+}
 
 impl Handler for TooltipWnd {
     fn proc(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1008,25 +1017,33 @@ impl Handler for TooltipWnd {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let mut rc = windows::Win32::Foundation::RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let g = Graphics::from_hdc(hdc);
-                    let r = Rect::new(0, 0, rc.right - rc.left, rc.bottom - rc.top);
-                    g.fill_rect(0xFFFF_FFFF, &r);
-                    let pen = Pen::new(0xFFA0_A0A0, 1.0);
-                    g.draw_rect_i(&pen, &r.adjusted(0, 0, -1, -1));
-                    let s = scale();
-                    let font = gfx::text_font(12.0 * s, false, false);
-                    let text = (*std::ptr::addr_of!(TIP_TEXT))
-                        .as_deref()
-                        .unwrap_or("");
-                    g.draw_text(
-                        text,
-                        &font,
-                        0xFF00_0000,
-                        &RectF::new(5.0, 1.0, r.w as f32 - 8.0, r.h as f32 - 2.0),
-                        0,
-                        1,
-                        true,
-                    );
+                    let (cw, chh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+                    // 双缓冲：一次上屏，拖动滑块时文字不闪
+                    let mut back = match self.back.take() {
+                        Some(b) if b.w == cw && b.h == chh => b,
+                        _ => crate::win32::gdi::Bitmap::new(cw, chh),
+                    };
+                    back.fill(0xFFFF_FFFF);
+                    {
+                        let g = Graphics::from_bitmap(&back);
+                        let r = Rect::new(0, 0, cw, chh);
+                        let pen = Pen::new(0xFFA0_A0A0, 1.0);
+                        g.draw_rect_i(&pen, &r.adjusted(0, 0, -1, -1));
+                        let s = scale();
+                        let font = gfx::text_font(12.0 * s, false, false);
+                        let text = (*std::ptr::addr_of!(TIP_TEXT)).as_deref().unwrap_or("");
+                        g.draw_text(
+                            text,
+                            &font,
+                            0xFF00_0000,
+                            &RectF::new(5.0, 1.0, cw as f32 - 8.0, chh as f32 - 2.0),
+                            0,
+                            1,
+                            true,
+                        );
+                    }
+                    back.blit_to(hdc, 0, 0, &Rect::new(0, 0, cw, chh));
+                    self.back = Some(back);
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }

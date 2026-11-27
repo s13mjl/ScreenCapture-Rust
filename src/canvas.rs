@@ -50,7 +50,10 @@ impl Canvas {
     pub fn board_graphics(&mut self) -> Graphics {
         self.ensure_board();
         let b = self.board.as_ref().unwrap();
-        Graphics::from_bitmap(b)
+        let g = Graphics::from_bitmap(b);
+        // 标注画在透明图形层上，用灰阶抗锯齿（ClearType 在这里会出彩边）
+        g.set_text_hint_grayscale();
+        g
     }
 
     // ------------------------------------------------------------ 撤销/重做

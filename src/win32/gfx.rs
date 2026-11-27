@@ -33,6 +33,7 @@ use windows::Win32::Graphics::GdiPlus::{
     InterpolationModeHighQualityBilinear, LineCapRound, LineJoinRound, MatrixOrderAppend, MatrixOrderPrepend,
     PixelOffsetModeHalf, RectF as GpRectF, SmoothingModeAntiAlias, StringAlignmentCenter,
     StringFormatFlagsNoClip, StringFormatFlagsNoWrap, TextRenderingHintAntiAlias,
+    TextRenderingHintClearTypeGridFit,
     UnitPixel,
 };
 
@@ -189,12 +190,27 @@ impl Graphics {
     pub fn set_quality(&self) {
         unsafe {
             let _ = GdipSetSmoothingMode(self.g, SmoothingModeAntiAlias);
-            // 等价 Qt 的 PreferAntialias + PreferNoHinting：只抗锯齿、不做网格拟合，
-            // 否则图标字体的斜线/曲线笔画会被吸附到像素网格，出现锯齿
-            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintAntiAlias);
+            // 默认给"正文/UI 文字"用 ClearType 网格拟合：10–12px 的中文只有这样
+            // 笔画才均匀、不发虚（等价系统原生 tooltip 的观感）。
+            // 矢量图标在 draw_glyph_center 里临时切成 AntiAlias（见该函数）。
+            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintClearTypeGridFit);
             let _ = GdipSetPixelOffsetMode(self.g, PixelOffsetModeHalf);
             let _ = GdipSetCompositingQuality(self.g, CompositingQualityHighQuality);
             let _ = GdipSetInterpolationMode(self.g, InterpolationModeHighQualityBilinear);
+        }
+    }
+
+    /// 正文/UI 文字：ClearType 网格拟合（锐利、笔画均匀）
+    pub fn set_text_hint_ui(&self) {
+        unsafe {
+            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintClearTypeGridFit);
+        }
+    }
+
+    /// 灰阶抗锯齿（画在带 alpha 的图形层上时用，避免 ClearType 彩边）
+    pub fn set_text_hint_grayscale(&self) {
+        unsafe {
+            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintAntiAlias);
         }
     }
 
@@ -394,7 +410,10 @@ impl Graphics {
         let x = (cx as f32 - w / 2.0).round();
         let y = (cy as f32 - h / 2.0).round();
         let rect = RectF::new(x, y, w + 3.0, h + 3.0);
+        // 矢量图标：不做网格拟合，纯灰阶抗锯齿，斜线/曲线才平滑
+        self.set_text_hint_grayscale();
         self.draw_text(text, font, c, &rect, 0, 0, true);
+        self.set_text_hint_ui();
     }
 
     /// 用块图填充区域（马赛克）
