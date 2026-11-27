@@ -42,6 +42,7 @@ pub struct Pin {
     editor: Option<TextEditor>,
     editor_shape: Option<usize>,
     cursor: Cursor,
+    back: Option<Bitmap>,
 }
 
 pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
@@ -64,6 +65,7 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         editor: None,
         editor_shape: None,
         cursor: Cursor::SizeAll,
+        back: None,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -444,76 +446,85 @@ impl Handler for Pin {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let g = Graphics::from_hdc(hdc);
+                    let (cw, chh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+
+                    // 双缓冲：整帧画在离屏位图上，最后一次 Blt 上屏（避免拖动标注时闪烁）
+                    let mut back = match self.back.take() {
+                        Some(b) if b.w == cw && b.h == chh => b,
+                        _ => Bitmap::new(cw, chh),
+                    };
+                    back.fill(0xFFFF_FFFF);
+
                     let img_w = self.img_w();
                     let img_h = self.img_h();
-                    // 整窗白底（含工具条区域）
-                    g.fill_rect(0xFFFF_FFFF, &Rect::new(0, 0, rc.right, rc.bottom));
-                    // 图像 + 标注：统一世界变换缩放
-                    g.set_clip(&Rect::new(0, 0, img_w, img_h));
-                    if self.scale_num != 1.0 {
-                        g.set_world_scale(self.scale_num, self.scale_num);
-                    }
-                    g.draw_image_at(&self.canvas.bg, 0, 0);
-                    self.canvas.paint(&g);
-                    g.reset_world();
-                    g.reset_clip();
-
-                    // 缩放比例
-                    if self.scale_num != 1.0 {
-                        let s = scale();
-                        let text = format!("Scale:{:.2}", self.scale_num);
-                        let font = gfx::text_font(10.0 * s, false, false);
-                        let (tw, _) = gfx::measure_text(&text, &font, true);
-                        let r =
-                            Rect::new(0, 0, tw as i32 + (14.0 * s) as i32, (30.0 * s) as i32);
-                        g.fill_rect(gfx::argb(120, 0, 0, 0), &r);
-                        let pen = Pen::new(0xFFFF_FFFF, 1.0 * s);
-                        g.draw_rect_i(&pen, &r);
-                        g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
-                    }
-
-                    // 右上角两个按钮
-                    if self.btns_visible {
-                        let s = scale();
-                        let bw = (33.0 * s) as i32;
-                        let bh = (30.0 * s) as i32;
-                        let r1 = Rect::new(img_w - bw * 2, 0, bw, bh);
-                        let r2 = Rect::new(img_w - bw, 0, bw, bh);
-                        g.fill_rect(
-                            gfx::argb(120, 0, 0, 0),
-                            &Rect::new(img_w - bw * 2, 0, bw * 2, bh),
-                        );
-                        if self.btns_hover == 0 {
-                            g.fill_rect(gfx::argb(220, 0, 0, 0), &r1);
-                        } else if self.btns_hover == 1 {
-                            g.fill_rect(gfx::argb(220, 0, 0, 0), &r2);
+                    {
+                        let g = Graphics::from_bitmap(&back);
+                        // 图像 + 标注：统一世界变换缩放
+                        g.set_clip(&Rect::new(0, 0, img_w, img_h));
+                        if self.scale_num != 1.0 {
+                            g.set_world_scale(self.scale_num, self.scale_num);
                         }
-                        let font = gfx::icon_font(13.0 * s);
-                        let c1 = if self.btns_hover == 0 {
-                            0xFFFF_FFFF
-                        } else {
-                            gfx::argb(188, 255, 255, 255)
-                        };
-                        let c2 = if self.btns_hover == 1 {
-                            0xFFFF_FFFF
-                        } else {
-                            gfx::argb(188, 255, 255, 255)
-                        };
-                        let i1 = char::from_u32(ui::IC_LINE).unwrap_or(' ');
-                        let i2 = char::from_u32(ui::IC_CLOSE).unwrap_or(' ');
-                        g.draw_text(&i1.to_string(), &font, c1, &r1.to_rectf(), 1, 1, true);
-                        g.draw_text(&i2.to_string(), &font, c2, &r2.to_rectf(), 1, 1, true);
-                    }
+                        g.draw_image_at(&self.canvas.bg, 0, 0);
+                        self.canvas.paint(&g);
+                        g.reset_world();
+                        g.reset_clip();
 
-                    // 工具条
-                    if let Some(bar) = self.bar.as_ref() {
-                        bar.paint(&g, Point::new(0, 0));
+                        // 缩放比例
+                        if self.scale_num != 1.0 {
+                            let s = scale();
+                            let text = format!("Scale:{:.2}", self.scale_num);
+                            let font = gfx::text_font(10.0 * s, false, false);
+                            let (tw, _) = gfx::measure_text(&text, &font, true);
+                            let r = Rect::new(0, 0, tw as i32 + (14.0 * s) as i32, (30.0 * s) as i32);
+                            g.fill_rect(gfx::argb(120, 0, 0, 0), &r);
+                            let pen = Pen::new(0xFFFF_FFFF, 1.0 * s);
+                            g.draw_rect_i(&pen, &r);
+                            g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+                        }
+
+                        // 右上角两个按钮
+                        if self.btns_visible {
+                            let s = scale();
+                            let bw = (33.0 * s) as i32;
+                            let bh = (30.0 * s) as i32;
+                            let r1 = Rect::new(img_w - bw * 2, 0, bw, bh);
+                            let r2 = Rect::new(img_w - bw, 0, bw, bh);
+                            g.fill_rect(
+                                gfx::argb(120, 0, 0, 0),
+                                &Rect::new(img_w - bw * 2, 0, bw * 2, bh),
+                            );
+                            if self.btns_hover == 0 {
+                                g.fill_rect(gfx::argb(220, 0, 0, 0), &r1);
+                            } else if self.btns_hover == 1 {
+                                g.fill_rect(gfx::argb(220, 0, 0, 0), &r2);
+                            }
+                            let font = gfx::icon_font(13.0 * s);
+                            let c1 = if self.btns_hover == 0 {
+                                0xFFFF_FFFF
+                            } else {
+                                gfx::argb(188, 255, 255, 255)
+                            };
+                            let c2 = if self.btns_hover == 1 {
+                                0xFFFF_FFFF
+                            } else {
+                                gfx::argb(188, 255, 255, 255)
+                            };
+                            let i1 = char::from_u32(ui::IC_LINE).unwrap_or(' ');
+                            let i2 = char::from_u32(ui::IC_CLOSE).unwrap_or(' ');
+                            g.draw_text(&i1.to_string(), &font, c1, &r1.to_rectf(), 1, 1, true);
+                            g.draw_text(&i2.to_string(), &font, c2, &r2.to_rectf(), 1, 1, true);
+                        }
+
+                        // 工具条
+                        if let Some(bar) = self.bar.as_ref() {
+                            bar.paint(&g, Point::new(0, 0));
+                        }
+                        if let Some(sb) = self.sub.as_ref() {
+                            sb.paint(&g, Point::new(0, 0));
+                        }
                     }
-                    if let Some(sb) = self.sub.as_ref() {
-                        sb.paint(&g, Point::new(0, 0));
-                    }
-                    drop(g);
+                    back.blit_to(hdc, 0, 0, &Rect::new(0, 0, cw, chh));
+                    self.back = Some(back);
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }

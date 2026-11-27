@@ -37,7 +37,7 @@ pub struct Overlay {
     pub oy: i32,
     pub w: i32,
     pub h: i32,
-    pub dark: Bitmap,
+    back: Option<Bitmap>,
     pub canvas: Canvas,
     pub mask: Rect,
     pub win_rects: Vec<Rect>,
@@ -51,6 +51,7 @@ pub struct Overlay {
     mouse_state: u32,
     pixel_info: bool,
     pi_rect: Rect,
+    pi_cursor: Point,
     hover_timer_on: bool,
     last_mask: Rect,
     last_text_rect: Rect,
@@ -83,7 +84,6 @@ impl Overlay {
         };
 
         // 预生成变暗背景（黑色 120/255 覆盖后的不透明图）
-        let dark = bg.darkened(120);
         let canvas = Canvas::new(bg);
 
         let ov = Overlay {
@@ -92,7 +92,7 @@ impl Overlay {
             oy: vr.top,
             w,
             h,
-            dark,
+            back: None,
             canvas,
             mask: Rect::ZERO,
             win_rects: Vec::new(),
@@ -106,6 +106,7 @@ impl Overlay {
             mouse_state: 0,
             pixel_info: true,
             pi_rect: Rect::ZERO,
+            pi_cursor: Point::new(0, 0),
             hover_timer_on: false,
             last_mask: Rect::ZERO,
             last_text_rect: Rect::ZERO,
@@ -666,7 +667,7 @@ impl Overlay {
                 (upd.right - upd.left).max(1),
                 (upd.bottom - upd.top).max(1),
             );
-            self.paint_dc(hdc, &dirty);
+            self.paint_region(hdc, &dirty);
             let _ = EndPaint(hwnd, &ps);
             if !self.logged_first_frame {
                 self.logged_first_frame = true;
@@ -675,30 +676,27 @@ impl Overlay {
         }
     }
 
-    /// 把画面绘制到指定 DC（可用于"显示前先画好首帧"）
-    fn paint_dc(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, dirty: &Rect) {
+    /// 把 dirty 区域渲染到后缓冲，再一次性拷到目标 DC。
+    ///
+    /// 双缓冲的意义：直接往窗口 DC 上"先擦后画"会让 DWM 合成出中间状态，
+    /// 表现为工具条/选区框闪烁、放大镜留拖影。这里统一离屏合成后单次上屏。
+    fn paint_region(&mut self, target: HDC, dirty: &Rect) {
+        let dirty = *dirty;
+        self.first_painted = true;
+
+        let mut back = self
+            .back
+            .take()
+            .unwrap_or_else(|| Bitmap::new(self.w, self.h));
+
+        // 1) 背景层：选区外压暗（黑色 120/255 覆盖），选区内保持原始亮度
+        self.fill_background(&mut back, &dirty);
+
+        // 2) GDI+ 在上面合成图形/边框/工具条
         {
-            let dirty = *dirty;
-
-            if !self.first_painted {
-                self.first_painted = true;
-            }
-            // 1) 先把所有 GDI 位块传送做完（不透明拷贝，最快路径）
-            self.dark.blit_to(hdc, dirty.x, dirty.y, &dirty);
-            let has_inner = !self.mask.is_empty() && self.mask.intersects(&dirty);
-            if has_inner {
-                // 2) 选区恢复亮度
-                self.canvas.bg.blit_to(hdc, self.mask.x, self.mask.y, &self.mask);
-            }
-            // 关键：GDI 与 GDI+ 混用同一个 DC 时必须先 flush，
-            // 否则 GDI+ 合成时读到的是尚未落盘的旧像素（图标/文字会发虚或丢失）。
-            unsafe {
-                let _ = GdiFlush();
-            }
-
-            // 3) 之后全部交给 GDI+
-            let g = Graphics::from_hdc(hdc);
+            let g = Graphics::from_bitmap(&back);
             g.set_clip(&dirty);
+            let has_inner = !self.mask.is_empty() && self.mask.intersects(&dirty);
 
             if has_inner {
                 let inner = self.mask.intersect(&dirty);
@@ -707,22 +705,22 @@ impl Overlay {
                     self.canvas.paint(&g);
                     g.set_clip(&dirty);
                 }
-                // 4) 选区边框
+                // 选区边框
                 let pen = Pen::new(0xFF16_76FF, 1.5 * self.scale_s);
                 g.draw_rect_i(
                     &pen,
                     &Rect::new(self.mask.x, self.mask.y, self.mask.w, self.mask.h),
                 );
-                // 5) 尺寸文字
+                // 尺寸文字
                 self.paint_size_text(&g);
             }
 
-            // 6) 放大镜
+            // 放大镜
             if self.pixel_info && self.state == ST_START {
                 self.paint_pixel_info(&g);
             }
 
-            // 7) 工具条
+            // 工具条
             if self.bar_visible {
                 if let Some(bar) = self.bar.as_ref() {
                     bar.paint(&g, Point::new(0, 0));
@@ -732,7 +730,7 @@ impl Overlay {
                 sb.paint(&g, Point::new(0, 0));
             }
 
-            // 8) 文本编辑框虚线边框
+            // 文本编辑框虚线边框
             if let Some(ed) = self.editor.as_ref() {
                 let r = ed.container_rect();
                 let pen = Pen::new(ed.color, 1.0 * self.scale_s).dashed(&[3.0, 3.0]);
@@ -746,8 +744,46 @@ impl Overlay {
                     ),
                 );
             }
+        }
 
-            drop(g);
+        // 3) 一次性上屏（单次 Blt，不会看到中间状态）
+        back.blit_to(target, dirty.x, dirty.y, &dirty);
+        self.back = Some(back);
+    }
+
+    /// 用背景图重建脏区：矩形外压暗，矩形内原样
+    fn fill_background(&self, back: &mut Bitmap, dirty: &Rect) {
+        let bg = self.canvas.bg.pixels();
+        let dst = back.pixels_mut();
+        let w = self.w;
+        let m = self.mask;
+        let x0 = dirty.x.max(0);
+        let y0 = dirty.y.max(0);
+        let x1 = (dirty.x + dirty.w).min(self.w);
+        let y1 = (dirty.y + dirty.h).min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mx1 = m.x + m.w;
+        let my1 = m.y + m.h;
+        // 167 ≈ 255-120：等价于在背景上叠 120/255 的黑色
+        const KEEP: u32 = 135;
+        for y in y0..y1 {
+            let row = (y * w) as usize;
+            let in_band = y >= m.y && y < my1 && !m.is_empty();
+            for x in x0..x1 {
+                let i = row + x as usize;
+                let c = bg[i];
+                let inside = in_band && x >= m.x && x < mx1;
+                if inside {
+                    dst[i] = c;
+                } else {
+                    let r = ((c >> 16) & 0xFF) * KEEP / 255;
+                    let g = ((c >> 8) & 0xFF) * KEEP / 255;
+                    let b = (c & 0xFF) * KEEP / 255;
+                    dst[i] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            }
         }
     }
 
@@ -828,9 +864,8 @@ impl Overlay {
 
     fn paint_pixel_info(&self, g: &Graphics) {
         let s = self.scale_s;
-        let p = window::screen_cursor_pos();
-        let cx = p.x - self.ox;
-        let cy = p.y - self.oy;
+        let cx = self.pi_cursor.x;
+        let cy = self.pi_cursor.y;
         let r = self.pixel_info_rect(cx, cy);
         // 背景
         g.fill_rect(gfx::argb(168, 0, 0, 0), &r);
@@ -862,8 +897,8 @@ impl Overlay {
             format!("CMYK (Ctrl+K) : {},{},{},{}", c, m, y, k),
             format!(
                 "POS (Ctrl+P) : X:{} Y:{}",
-                p.x,
-                p.y
+                cx + self.ox,
+                cy + self.oy
             ),
         ];
         for (i, line) in lines.iter().enumerate() {
@@ -906,8 +941,8 @@ impl Overlay {
                     Some(name) => ui::tooltip_for(name),
                     None => Tooltip::hide(),
                 }
-                // 气泡是独立置顶窗口，插入后立即把遮罩压回最前
-                self.raise_topmost();
+                // 气泡是独立置顶窗口，插入后重新整理置顶顺序
+                ui::raise_owner();
             }
             if idx >= 0 {
                 self.cursor = Cursor::Hand;
@@ -974,10 +1009,12 @@ impl Overlay {
 
         if self.state <= ST_TOOL {
             if self.state == ST_START {
-                // 放大镜跟随
+                // 放大镜跟随：位置记录在 pi_cursor，绘制时只用这份快照，
+                // 否则批处理期间光标继续移动会让"失效区域"和"实际绘制位置"错位 → 拖影
                 let old = self.pi_rect;
                 let p = window::screen_cursor_pos();
-                self.pi_rect = self.pixel_info_rect(p.x - self.ox, p.y - self.oy);
+                self.pi_cursor = Point::new(p.x - self.ox, p.y - self.oy);
+                self.pi_rect = self.pixel_info_rect(self.pi_cursor.x, self.pi_cursor.y);
                 self.invalidate(old.union(&self.pi_rect));
                 self.pixel_info = true;
             }
@@ -1331,15 +1368,7 @@ impl Handler for Overlay {
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_TOPMOST {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
+                        ui::raise_owner();
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_HOVER {
@@ -1417,6 +1446,20 @@ impl Overlay {
                 crate::win32::gdi::save_png(&path, &bmp, 6);
             }
         };
+
+        // ---- 0) 放大镜跟随：连续移动后只应留下一个放大镜（检查拖影）
+        for i in 0..8 {
+            let x = 240 + i * 150;
+            let y = 220 + i * 70;
+            unsafe {
+                let _ = SetCursorPos(x, y);
+            }
+            self.on_mouse_move(x, y);
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
+        shot("00_magnifier", self);
 
         // ---- 1) 起始状态：全屏变暗 + 放大镜
         self.on_mouse_move(self.w / 2, self.h / 2);
@@ -1606,7 +1649,7 @@ impl Overlay {
                 let full = Rect::new(0, 0, rc.right.max(1), rc.bottom.max(1));
                 let hdc = GetDC(Some(self.hwnd));
                 if !hdc.is_invalid() {
-                    self.paint_dc(hdc, &full);
+                    self.paint_region(hdc, &full);
                     let _ = ReleaseDC(Some(self.hwnd), hdc);
                 }
                 self.logged_first_frame = true;
@@ -1647,7 +1690,8 @@ impl Overlay {
             }
         }
         let p = window::screen_cursor_pos();
-        self.pi_rect = self.pixel_info_rect(p.x - self.ox, p.y - self.oy);
+        self.pi_cursor = Point::new(p.x - self.ox, p.y - self.oy);
+        self.pi_rect = self.pixel_info_rect(self.pi_cursor.x, self.pi_cursor.y);
         self.cursor = Cursor::Cross;
     }
 }

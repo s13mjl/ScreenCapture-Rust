@@ -848,13 +848,26 @@ pub fn set_topmost_owner(h: HWND) {
     }
 }
 
-/// 气泡是独立的置顶窗口，它的插入会打乱置顶顺序，
-/// 因此每次显示后都把宿主重新插回置顶组最前。
-fn reassert_owner() {
+/// 把宿主窗口压回置顶组最前；若气泡正在显示，再把气泡压到宿主之上。
+///
+/// 顺序很重要：先抬宿主（压过其它程序的置顶窗口），再抬气泡（否则会被宿主盖住）。
+pub fn raise_owner() {
     unsafe {
         if TOPMOST_OWNER.0 != std::ptr::null_mut() {
             let _ = SetWindowPos(
                 TOPMOST_OWNER,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let tip = TOOLTIP_HWND;
+        if tip.0 != std::ptr::null_mut() && IsWindowVisible(tip).as_bool() {
+            let _ = SetWindowPos(
+                tip,
                 Some(HWND_TOPMOST),
                 0,
                 0,
@@ -913,7 +926,6 @@ impl Tooltip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
-            reassert_owner();
         }
     }
 
@@ -938,7 +950,6 @@ impl Tooltip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
-            reassert_owner();
         }
     }
 
