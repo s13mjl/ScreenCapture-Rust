@@ -32,7 +32,8 @@ use windows::Win32::Graphics::GdiPlus::{
     GpGraphics, GpImage, GpPath, GpPen, GpSolidFill, GpStringFormat,
     InterpolationModeHighQualityBilinear, LineCapRound, LineJoinRound, MatrixOrderAppend, MatrixOrderPrepend,
     PixelOffsetModeHalf, RectF as GpRectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringFormatFlagsNoClip, StringFormatFlagsNoWrap, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    StringFormatFlagsNoClip, StringFormatFlagsNoWrap, TextRenderingHintAntiAlias,
+    UnitPixel,
 };
 
 use crate::geom::{Rect, RectF};
@@ -188,7 +189,9 @@ impl Graphics {
     pub fn set_quality(&self) {
         unsafe {
             let _ = GdipSetSmoothingMode(self.g, SmoothingModeAntiAlias);
-            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintAntiAliasGridFit);
+            // 等价 Qt 的 PreferAntialias + PreferNoHinting：只抗锯齿、不做网格拟合，
+            // 否则图标字体的斜线/曲线笔画会被吸附到像素网格，出现锯齿
+            let _ = GdipSetTextRenderingHint(self.g, TextRenderingHintAntiAlias);
             let _ = GdipSetPixelOffsetMode(self.g, PixelOffsetModeHalf);
             let _ = GdipSetCompositingQuality(self.g, CompositingQualityHighQuality);
             let _ = GdipSetInterpolationMode(self.g, InterpolationModeHighQualityBilinear);
@@ -380,6 +383,18 @@ impl Graphics {
             );
             let _ = GdipDeleteBrush(b as *mut GpBrush);
         }
+    }
+
+    /// 以整数像素为中心绘制单个字形/图标。
+    ///
+    /// GDI+ 的 DrawString 在"居中"时会算出小数坐标，半像素偏移会让抗锯齿边缘发虚/发毛。
+    /// 这里先量出字形尺寸，再把左上角取整后绘制。
+    pub fn draw_glyph_center(&self, text: &str, font: &Font, c: u32, cx: i32, cy: i32) {
+        let (w, h) = glyph_size(text, font);
+        let x = (cx as f32 - w / 2.0).round();
+        let y = (cy as f32 - h / 2.0).round();
+        let rect = RectF::new(x, y, w + 3.0, h + 3.0);
+        self.draw_text(text, font, c, &rect, 0, 0, true);
     }
 
     /// 用块图填充区域（马赛克）
@@ -706,7 +721,9 @@ fn font_impl(kind: u8, px: f32, bold: bool, italic: bool) -> Font {
             style |= 2;
         }
         let mut f: *mut GpFont = ptr::null_mut();
-        if GdipCreateFont(fam, px, style, UnitPixel, &mut f).0 != 0 {
+        // 字号取整：小数 em 会让笔画宽度忽粗忽细
+        let px_i = px.round().max(1.0);
+        if GdipCreateFont(fam, px_i, style, UnitPixel, &mut f).0 != 0 {
             return Font {
                 p: ptr::null_mut(),
             };
@@ -729,7 +746,7 @@ pub fn measure_text(text: &str, font: &Font, nowrap: bool) -> (f32, f32) {
         let tmp = c.measure.as_ref().unwrap();
         let mut g: *mut GpGraphics = ptr::null_mut();
         let _ = GdipGetImageGraphicsContext(tmp.gp as *mut GpImage, &mut g);
-        let _ = GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+        let _ = GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
         let fmt = string_format(0, 0, nowrap);
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let layout = GpRectF {
@@ -755,6 +772,21 @@ pub fn measure_text(text: &str, font: &Font, nowrap: bool) -> (f32, f32) {
         let _ = GdipDeleteGraphics(g);
         (bb.Width, bb.Height)
     }
+}
+
+/// 字形尺寸缓存（key: 文本 + 字体指针），避免每帧重复 MeasureString
+fn glyph_size(text: &str, font: &Font) -> (f32, f32) {
+    static CACHE: OnceLock<Mutex<HashMap<(String, usize), (f32, f32)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (text.to_string(), font.p as usize);
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(&key).copied()) {
+        return v;
+    }
+    let v = measure_text(text, font, true);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, v);
+    }
+    v
 }
 
 /// 单行行高

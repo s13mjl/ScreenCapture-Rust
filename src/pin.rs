@@ -511,8 +511,20 @@ impl Handler for Pin {
                             };
                             let i1 = char::from_u32(ui::IC_LINE).unwrap_or(' ');
                             let i2 = char::from_u32(ui::IC_CLOSE).unwrap_or(' ');
-                            g.draw_text(&i1.to_string(), &font, c1, &r1.to_rectf(), 1, 1, true);
-                            g.draw_text(&i2.to_string(), &font, c2, &r2.to_rectf(), 1, 1, true);
+                            g.draw_glyph_center(
+                                &i1.to_string(),
+                                &font,
+                                c1,
+                                r1.x + r1.w / 2,
+                                r1.y + r1.h / 2,
+                            );
+                            g.draw_glyph_center(
+                                &i2.to_string(),
+                                &font,
+                                c2,
+                                r2.x + r2.w / 2,
+                                r2.y + r2.h / 2,
+                            );
                         }
 
                         // 工具条

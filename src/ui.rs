@@ -350,14 +350,12 @@ impl MainBar {
                 TEXT_DARK
             };
             let ch = char::from_u32(it.icon).unwrap_or(' ');
-            g.draw_text(
+            g.draw_glyph_center(
                 &ch.to_string(),
                 &font,
                 color,
-                &br.to_rectf(),
-                1,
-                1,
-                true,
+                br.x + br.w / 2,
+                br.y + br.h / 2,
             );
         }
     }
@@ -772,7 +770,13 @@ impl SubBar {
             fill_round_rect(g, bg, &br, 6.0 * s);
             let color = if it.checked { TEXT_ON } else { TEXT_DARK };
             let ch = char::from_u32(it.icon).unwrap_or(' ');
-            g.draw_text(&ch.to_string(), &font, color, &br.to_rectf(), 1, 1, true);
+            g.draw_glyph_center(
+                &ch.to_string(),
+                &font,
+                color,
+                br.x + br.w / 2,
+                br.y + br.h / 2,
+            );
             cx += bw;
         }
 
@@ -812,7 +816,13 @@ impl SubBar {
                     IC_RADIO_OFF
                 };
                 let ch = char::from_u32(icon).unwrap_or(' ');
-                g.draw_text(&ch.to_string(), &font, COLORS[j], &cell.to_rectf(), 1, 1, true);
+                g.draw_glyph_center(
+                    &ch.to_string(),
+                    &font,
+                    COLORS[j],
+                    cell.x + cell.w / 2,
+                    cell.y + cell.h / 2,
+                );
             }
         }
     }
