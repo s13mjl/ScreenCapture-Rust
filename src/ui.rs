@@ -4,8 +4,7 @@
 //! 这里把工具条整体直接画在遮罩层上，命中测试用矩形判断。
 //! 主工具条只占一次绘制，无子窗口 → 拖动时不产生任何窗口管理开销。
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{BLENDFUNCTION, AC_SRC_ALPHA, AC_SRC_OVER};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{cmd, lang};
@@ -13,7 +12,7 @@ use crate::geom::{Point, Rect, RectF};
 use crate::lang::t;
 use crate::shapes::Kind;
 use crate::win32::gfx::{self, Graphics, Path, Pen};
-use crate::win32::window::{scale, Handler, Window};
+use crate::win32::window::scale;
 
 // ---------------------------------------------------------------- 图标码位
 
@@ -850,9 +849,6 @@ fn fill_round_circle(g: &Graphics, color: u32, x: f32, y: f32, d: f32) {
 
 // ---------------------------------------------------------------- 提示气泡
 
-static mut TOOLTIP_HWND: HWND = HWND(std::ptr::null_mut());
-static mut TIP_TEXT: Option<String> = None;
-/// 需要保持置顶的宿主窗口（遮罩层）
 static mut TOPMOST_OWNER: HWND = HWND(std::ptr::null_mut());
 
 pub fn set_topmost_owner(h: HWND) {
@@ -861,10 +857,7 @@ pub fn set_topmost_owner(h: HWND) {
     }
 }
 
-/// 把宿主窗口压回置顶组最前；若气泡正在显示，再把气泡压到宿主之上。
-///
-/// 顺序很重要：先抬宿主（压过其它程序的置顶窗口），再抬气泡（否则会被宿主盖住）。
-/// 是否有别的可见置顶窗口压在我们上面（气泡除外）
+/// 是否有别的可见置顶窗口压在我们上面
 pub fn overlay_is_covered() -> bool {
     unsafe {
         if TOPMOST_OWNER.0 == std::ptr::null_mut() {
@@ -875,7 +868,7 @@ pub fn overlay_is_covered() -> bool {
             if w.0.is_null() {
                 break;
             }
-            if w != TOOLTIP_HWND && IsWindowVisible(w).as_bool() {
+            if IsWindowVisible(w).as_bool() {
                 let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
                 if ex & (WS_EX_TOPMOST.0 as isize) != 0 {
                     return true;
@@ -887,6 +880,7 @@ pub fn overlay_is_covered() -> bool {
     }
 }
 
+/// 把宿主窗口重新插回置顶组最前（仅在确实被盖住时调用）
 pub fn raise_owner() {
     unsafe {
         if TOPMOST_OWNER.0 != std::ptr::null_mut() {
@@ -900,171 +894,112 @@ pub fn raise_owner() {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        let tip = TOOLTIP_HWND;
-        if tip.0 != std::ptr::null_mut() && IsWindowVisible(tip).as_bool() {
-            let _ = SetWindowPos(
-                tip,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
     }
 }
 
-static mut TIP_BACK: Option<crate::win32::gdi::Bitmap> = None;
-static mut TIP_VISIBLE: bool = false;
+static mut TIP_TEXT: Option<String> = None;
+static mut TIP_RECT: Rect = Rect::ZERO;
 
 pub struct Tooltip;
 
 impl Tooltip {
-    fn ensure() -> HWND {
+    fn tip_size(text: &str) -> (i32, i32) {
+        let s = scale();
+        let font = gfx::text_font(12.0 * s, false, false);
+        let (tw, th) = gfx::measure_text(text, &font, true);
+        ((tw + 12.0 * s) as i32, (th + 6.0 * s).max(16.0 * s) as i32)
+    }
+
+    fn set(text: &str, x: i32, y: i32) -> Rect {
         unsafe {
-            if TOOLTIP_HWND.0 != std::ptr::null_mut() {
-                return TOOLTIP_HWND;
+            let old = TIP_RECT;
+            let same = (*std::ptr::addr_of!(TIP_TEXT)).as_deref() == Some(text)
+                && !old.is_empty()
+                && old.x == x
+                && old.y == y;
+            if same {
+                return Rect::ZERO;
             }
-            // 分层窗口：位置与像素由 UpdateLayeredWindow 一次原子提交。
-            // 普通 popup 用 SetWindowPos 移动时会经历擦旧位置、画新位置两步，
-            // DWM 会把中间帧合成出去，表现为拖滑块时气泡里的字闪烁。
-            let h = Window::create(
-                WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED,
-                WS_POPUP,
-                windows::Win32::Foundation::RECT {
-                    left: 0,
-                    top: 0,
-                    right: 10,
-                    bottom: 10,
-                },
-                None,
-                Box::new(TooltipWnd),
-                windows::core::w!("tip"),
-            );
-            TOOLTIP_HWND = h;
-            h
+            let (w, h) = Self::tip_size(text);
+            *std::ptr::addr_of_mut!(TIP_TEXT) = Some(text.to_string());
+            *std::ptr::addr_of_mut!(TIP_RECT) = Rect::new(x, y, w, h);
+            // 返回旧位置与新位置的并集（外扩 2px 供描边使用）
+            if old.is_empty() {
+                (*std::ptr::addr_of!(TIP_RECT)).adjusted(-2, -2, 2, 2)
+            } else {
+                old.union(&(*std::ptr::addr_of!(TIP_RECT)))
+                    .adjusted(-2, -2, 2, 2)
+            }
         }
     }
 
-    pub fn show(text: &str, sx: i32, sy: i32) {
+    pub fn show(text: &str, sx: i32, sy: i32) -> Rect {
         if text.is_empty() {
-            return;
+            return Self::hide();
         }
         let s = scale();
-        Self::place(text, sx + (12.0 * s) as i32, sy + (16.0 * s) as i32);
+        Self::set(text, sx + (12.0 * s) as i32, sy + (16.0 * s) as i32)
     }
 
-    pub fn show_at(text: &str, sx: i32, sy: i32) {
+    pub fn show_at(text: &str, sx: i32, sy: i32) -> Rect {
         if text.is_empty() {
-            return;
+            return Self::hide();
         }
-        Self::place(text, sx, sy);
+        Self::set(text, sx, sy)
     }
 
-    /// 把文字画到离屏位图，再用 UpdateLayeredWindow 一次性提交位置和像素。
-    fn place(text: &str, x: i32, y: i32) {
-        let hwnd = Self::ensure();
+    pub fn hide() -> Rect {
         unsafe {
-            let changed = (*std::ptr::addr_of!(TIP_TEXT)).as_deref() != Some(text);
-            TIP_TEXT = Some(text.to_string());
+            let old = TIP_RECT;
+            if old.is_empty() {
+                return Rect::ZERO;
+            }
+            *std::ptr::addr_of_mut!(TIP_TEXT) = None;
+            *std::ptr::addr_of_mut!(TIP_RECT) = Rect::ZERO;
+            old.adjusted(-2, -2, 2, 2)
+        }
+    }
+
+    /// 把气泡画进宿主窗口的后缓冲；ox/oy 是宿主窗口的屏幕原点。
+    /// 与工具条/放大镜共用同一块后缓冲，因此不存在跨窗口合成的中间帧。
+    pub fn paint(g: &Graphics, ox: i32, oy: i32) {
+        unsafe {
+            let text = match (*std::ptr::addr_of!(TIP_TEXT)).as_deref() {
+                Some(t) if !t.is_empty() => t,
+                _ => return,
+            };
+            let r = (*std::ptr::addr_of!(TIP_RECT)).translated(-ox, -oy);
+            if r.is_empty() {
+                return;
+            }
+            g.fill_rect(0xFFFF_FFFF, &r);
+            let pen = Pen::new(0xFFA0_A0A0, 1.0);
+            g.draw_rect_i(&pen, &r.adjusted(0, 0, -1, -1));
             let s = scale();
             let font = gfx::text_font(12.0 * s, false, false);
-            let (tw, th) = gfx::measure_text(text, &font, true);
-            let wpx = (tw + 12.0 * s) as i32;
-            let hpx = (th + 6.0 * s).max(16.0 * s) as i32;
-
-            let resized = (*std::ptr::addr_of!(TIP_BACK))
-                .as_ref()
-                .map(|b| b.w != wpx || b.h != hpx)
-                .unwrap_or(true);
-            if resized {
-                TIP_BACK = Some(crate::win32::gdi::Bitmap::new(wpx, hpx));
-            }
-            // 文字或尺寸没变就不重画位图（但位置仍会随光标更新）
-            if changed || resized {
-                let back = (*std::ptr::addr_of_mut!(TIP_BACK)).as_mut().unwrap();
-                back.fill(0xFFFF_FFFF);
-                {
-                    let g = Graphics::from_bitmap(back);
-                    let r = Rect::new(0, 0, wpx, hpx);
-                    let pen = Pen::new(0xFFA0_A0A0, 1.0);
-                    g.draw_rect_i(&pen, &r.adjusted(0, 0, -1, -1));
-                    g.draw_text(
-                        text,
-                        &font,
-                        0xFF00_0000,
-                        &RectF::new(5.0, 1.0, wpx as f32 - 8.0, hpx as f32 - 2.0),
-                        0,
-                        1,
-                        true,
-                    );
-                }
-            }
-
-            let mut size = SIZE { cx: wpx, cy: hpx };
-            let mut pt = POINT { x, y };
-            let mut src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let back = (*std::ptr::addr_of!(TIP_BACK)).as_ref().unwrap();
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&mut pt),
-                Some(&mut size),
-                Some(back.hdc),
-                Some(&mut src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
+            g.draw_text(
+                text,
+                &font,
+                0xFF00_0000,
+                &RectF::new(
+                    r.x as f32 + 5.0,
+                    r.y as f32 + 1.0,
+                    r.w as f32 - 8.0,
+                    r.h as f32 - 2.0,
+                ),
+                0,
+                1,
+                true,
             );
-            if !TIP_VISIBLE {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                TIP_VISIBLE = true;
-            }
-        }
-    }
-
-    pub fn hide() {
-        unsafe {
-            if TOOLTIP_HWND.0 != std::ptr::null_mut() && TIP_VISIBLE {
-                let _ = ShowWindow(TOOLTIP_HWND, SW_HIDE);
-                TIP_VISIBLE = false;
-            }
         }
     }
 }
 
-struct TooltipWnd;
-
-impl Handler for TooltipWnd {
-    fn proc(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        unsafe {
-            match msg {
-                WM_ERASEBKGND => LRESULT(1),
-                WM_NCHITTEST => LRESULT(-1),
-                // 分层窗口的内容由 UpdateLayeredWindow 提供，不在这里绘制
-                WM_PAINT => LRESULT(0),
-                _ => DefWindowProcW(hwnd, msg, wp, lp),
-            }
-        }
-    }
-}
-
-pub fn tooltip_for(name: &str) {
+pub fn tooltip_for(name: &str) -> Rect {
     let text = t(lang(), name);
     if text.is_empty() {
-        return;
+        return Tooltip::hide();
     }
     let p = crate::win32::window::screen_cursor_pos();
-    Tooltip::show(text, p.x, p.y);
+    Tooltip::show(text, p.x, p.y)
 }

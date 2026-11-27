@@ -447,6 +447,8 @@ impl Handler for Pin {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     let (cw, chh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
 
                     // 双缓冲：整帧画在离屏位图上，最后一次 Blt 上屏（避免拖动标注时闪烁）
                     let mut back = match self.back.take() {
@@ -534,6 +536,7 @@ impl Handler for Pin {
                         if let Some(sb) = self.sub.as_ref() {
                             sb.paint(&g, Point::new(0, 0));
                         }
+                        Tooltip::paint(&g, wr.left, wr.top);
                     }
                     back.blit_to(hdc, 0, 0, &Rect::new(0, 0, cw, chh));
                     self.back = Some(back);
@@ -706,11 +709,15 @@ impl Pin {
                 }
             }
             if need_repaint {
-                self.invalidate();
                 match tip {
-                    Some(name) => ui::tooltip_for(name),
-                    None => Tooltip::hide(),
+                    Some(name) => {
+                        let _ = ui::tooltip_for(name);
+                    }
+                    None => {
+                        let _ = Tooltip::hide();
+                    }
                 }
+                self.invalidate();
             }
             if idx >= 0 {
                 self.cursor = Cursor::Hand;

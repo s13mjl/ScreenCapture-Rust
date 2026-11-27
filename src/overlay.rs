@@ -199,6 +199,30 @@ impl Overlay {
         }
     }
 
+    /// 失效一个"屏幕坐标"矩形（气泡返回的是屏幕坐标）
+    fn invalidate_screen(&self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        self.invalidate(r.translated(-self.ox, -self.oy));
+    }
+
+    fn hide_tip(&self) {
+        let r = Tooltip::hide();
+        self.invalidate_screen(r);
+    }
+
+    fn show_tip(&self, name: &str) {
+        let r = ui::tooltip_for(name);
+        self.invalidate_screen(r);
+    }
+
+    fn show_tip_text(&self, text: &str) {
+        let p = window::screen_cursor_pos();
+        let r = Tooltip::show(text, p.x, p.y);
+        self.invalidate_screen(r);
+    }
+
     fn invalidate_all(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -491,7 +515,7 @@ impl Overlay {
             let r = sb.rect().adjusted(-2, -2, 2, 2);
             self.invalidate(r);
         }
-        Tooltip::hide();
+        self.hide_tip();
     }
 
     fn bar_hit(&self, x: i32, y: i32) -> i32 {
@@ -536,7 +560,7 @@ impl Overlay {
                     self.state = ST_TOOL;
                     self.cursor = Cursor::Cross;
                     self.invalidate(self.bar.as_ref().unwrap().rect());
-                    Tooltip::hide();
+                    self.hide_tip();
                     return;
                 }
                 self.state = item.state;
@@ -550,7 +574,7 @@ impl Overlay {
                 self.bar.as_mut().unwrap().checked_center_x = center;
                 self.open_sub_bar(item.state);
                 self.invalidate_all();
-                Tooltip::hide();
+                self.hide_tip();
             }
             ui::ItemKind::Action => {
                 if !item.enabled {
@@ -783,6 +807,8 @@ impl Overlay {
             if let Some(sb) = self.sub.as_ref() {
                 sb.paint(&g, Point::new(0, 0));
             }
+            // 气泡与工具条同处一块后缓冲，一次上屏（不单独建窗口，避免跨窗口闪烁）
+            Tooltip::paint(&g, self.ox, self.oy);
 
             // 文本编辑框虚线边框
             if let Some(ed) = self.editor.as_ref() {
@@ -1003,11 +1029,9 @@ impl Overlay {
             if !rect_to_update.is_empty() {
                 self.invalidate(rect_to_update.adjusted(-2, -2, 2, 2));
                 match hovered_name {
-                    Some(name) => ui::tooltip_for(name),
-                    None => Tooltip::hide(),
+                    Some(name) => self.show_tip(name),
+                    None => self.hide_tip(),
                 }
-                // 气泡是独立置顶窗口，插入后重新整理置顶顺序
-                ui::raise_owner();
             }
             if idx >= 0 {
                 self.cursor = Cursor::Hand;
@@ -1027,17 +1051,16 @@ impl Overlay {
                 match hk {
                     HoverKind::Check(i) => {
                         let name = self.sub.as_ref().unwrap().checks[i].name;
-                        ui::tooltip_for(name);
+                        self.show_tip(name);
                     }
                     HoverKind::Color(i) => {
                         let text = crate::lang::t(crate::app::lang(), ui::COLOR_NAMES[i]);
-                        let p = window::screen_cursor_pos();
-                        Tooltip::show(text, p.x, p.y);
+                        self.show_tip_text(text);
                     }
                     HoverKind::Slider => {
                         self.show_slider_tip(x);
                     }
-                    HoverKind::None => Tooltip::hide(),
+                    HoverKind::None => self.hide_tip(),
                 }
             } else if hk == HoverKind::Slider {
                 self.show_slider_tip(x);
@@ -1329,7 +1352,8 @@ impl Overlay {
                 let kx = sb.x + sl.knob_x() as i32 - (10.0 * s) as i32;
                 let ky = sb.y - (30.0 * s) as i32;
                 let _ = x;
-                Tooltip::show_at(&text, kx + self.ox, ky + self.oy);
+                let r = Tooltip::show_at(&text, kx + self.ox, ky + self.oy);
+                self.invalidate_screen(r);
             }
         }
     }
@@ -1376,7 +1400,7 @@ impl Overlay {
             if self.bar_visible {
                 self.hide_bar();
             }
-            Tooltip::hide();
+            self.hide_tip();
             self.mask_press(x, y);
         } else {
             let new_kind = self.current_new_kind();
