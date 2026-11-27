@@ -484,11 +484,11 @@ impl Overlay {
     fn hide_bar(&mut self) {
         self.bar_visible = false;
         if let Some(b) = self.bar.as_ref() {
-            let r = b.rect();
+            let r = b.rect().adjusted(-2, -2, 2, 2);
             self.invalidate(r);
         }
         if let Some(sb) = self.sub.take() {
-            let r = sb.rect();
+            let r = sb.rect().adjusted(-2, -2, 2, 2);
             self.invalidate(r);
         }
         Tooltip::hide();
@@ -980,6 +980,12 @@ impl Overlay {
     // ------------------------------------------------------------ 事件
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        // 兜底：如果还认为在拖动、但左键其实已经松开（抬起消息丢失），
+        // 先补一次松开处理，否则工具条会一直处于隐藏状态。
+        if self.dragging && !is_left_down() {
+            self.on_mouse_up(x, y);
+        }
+
         // 工具条悬停
         if self.bar_visible {
             let idx = self.bar_hit(x, y);
@@ -1365,8 +1371,11 @@ impl Overlay {
             self.invalidate(old);
             self.mask_press(x, y);
         } else if self.state <= ST_TOOL {
-            // 原版在按下时会隐藏工具条、松开再显示；这里改为始终可见，
-            // 避免任何"隐藏之后没能恢复"的窗口期（松开时仍会重新定位）。
+            // 与原版一致：按下时隐藏工具条（避免挡住框选/拖动），
+            // 松开后由 on_mouse_up 重新定位并显示。
+            if self.bar_visible {
+                self.hide_bar();
+            }
             Tooltip::hide();
             self.mask_press(x, y);
         } else {
@@ -1480,6 +1489,11 @@ impl Overlay {
             let _ = SetCursorPos(p.x + dx, p.y + dy);
         }
     }
+}
+
+/// 左键当前是否真的按着
+fn is_left_down() -> bool {
+    unsafe { GetKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 fn is_shift_down() -> bool {
