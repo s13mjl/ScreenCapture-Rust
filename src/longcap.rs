@@ -101,14 +101,14 @@ pub struct LongCap {
     area_h: i32,
     target_hwnd: HWND,
     first_check: bool,
+    /// 上一次成功拼接的滚动量（用于识别异常的误匹配）
+    last_scroll: i32,
     start_y: i32,
     start_x: i32,
     end_x: i32,
     cap_started: bool,
     /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
     cap_timer_pending: bool,
-    /// 当前缩略图在分层窗口表面的矩形（抓屏前临时抹掉用）
-    preview_rect: Rect,
 }
 
 pub fn create() -> Option<HWND> {
@@ -145,12 +145,12 @@ pub fn create() -> Option<HWND> {
         area_h: 0,
         target_hwnd: HWND::default(),
         first_check: true,
+        last_scroll: 0,
         start_y: -1,
         start_x: 999999,
         end_x: -1,
         cap_started: false,
         cap_timer_pending: false,
-        preview_rect: Rect::ZERO,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -203,7 +203,6 @@ impl LongCap {
         let s = scale();
         // 1) 清空
         self.surface.fill(0);
-        self.preview_rect = Rect::ZERO;
         // 2) 选区外变暗
         let m = self.mask;
         let dark = gfx::argb(120, 0, 0, 0);
@@ -299,7 +298,6 @@ impl LongCap {
                     g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
                     let pen = Pen::new(0xFF16_76FF, 1.0 * s);
                     g.draw_rect_i(&pen, &dst);
-                    self.preview_rect = dst;
                 }
             }
 
@@ -598,6 +596,7 @@ impl LongCap {
         // 手动滚动模式：不抢焦点、不自动发滚轮，只安装全局钩子监听用户滚轮。
         // 焦点留给目标窗口，用户滚哪里就滚哪个窗口。
         self.first_check = true;
+        self.last_scroll = 0;
         let hook_area = RECT {
             left: self.area_x,
             top: self.area_y,
@@ -619,109 +618,109 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        // 抓屏前把预览画面从分层窗口临时抹掉，避免它被截进结果图。
-        // 抹掉的区域在选区外（或尽量小地重叠），用户几乎察觉不到；
-        // 抓完后的 invalidate_all 会触发重绘，预览立即回来。
-        // 注意：必须在借用 img1 之前做，否则借用冲突。
-        let pr = self.preview_rect;
-        if !pr.is_empty() {
-            self.surface_fill(pr.x, pr.y, pr.w, pr.h, 0);
-            self.push_surface();
-        }
         let Some(img1) = self.img1.as_ref() else {
             return;
         };
+        // 预览画在分层窗口上；BitBlt(SRCCOPY) 抓不到分层窗口，
+        // 所以预览不会进结果图，不需要"临时抹掉预览"那套（反而让预览闪烁/消失）。
         let Some(img2) =
             crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h)
         else {
             return;
         };
 
-        // 每帧都重新分析差异区域：滚动内容会变（比如滚到不同布局），
-        // 固定用第一次的差异带会导致后续匹配越来越不准。
-        let mut first_y = -1i32;
-        let mut min_x = i32::MAX;
-        let mut max_x = -1i32;
-        let mut diff_count = 0usize;
-        {
-            let p1 = img1.pixels();
-            let p2 = img2.pixels();
-            let w = img1.w;
-            for y in 0..img1.h {
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    if p1[row + x as usize] != p2[row + x as usize] {
-                        diff_count += 1;
-                        if first_y < 0 {
-                            first_y = y as i32;
-                        }
-                        if (x as i32) < min_x {
-                            min_x = x as i32;
-                        }
-                        if (x as i32) > max_x {
-                            max_x = x as i32;
+        // 与原版一致：差异区域只在第一次确定，之后全程固定。
+        // 每帧重算会让 start_y 漂移，拼接位置忽大忽小 → 画面断裂。
+        if self.first_check {
+            self.first_check = false;
+            let mut first_y = -1i32;
+            let mut min_x = i32::MAX;
+            let mut max_x = -1i32;
+            let mut diff_count = 0usize;
+            {
+                let p1 = img1.pixels();
+                let p2 = img2.pixels();
+                let w = img1.w;
+                for y in 0..img1.h {
+                    let row = (y * w) as usize;
+                    for x in 0..w {
+                        if p1[row + x as usize] != p2[row + x as usize] {
+                            diff_count += 1;
+                            if first_y < 0 {
+                                first_y = y;
+                            }
+                            if (x as i32) < min_x {
+                                min_x = x as i32;
+                            }
+                            if (x as i32) > max_x {
+                                max_x = x as i32;
+                            }
                         }
                     }
                 }
             }
+            let total_px = (img1.w as usize * img1.h as usize).max(1);
+            if first_y < 0 || max_x < 0 || diff_count < total_px / 2000 {
+                return;
+            }
+            self.start_y = first_y;
+            self.start_x = min_x;
+            self.end_x = max_x;
         }
 
-        // 差异量太少 = 画面没真正滚动（只是光标闪烁/动态小元素）。
-        // 这种情况必须跳过，否则窄差异带会误匹配出很大的 y，
-        // 把固定画面一遍遍追加，变成"拉下来的一大串"。
-        let total_px = (img1.w as usize * img1.h as usize).max(1);
-        if first_y < 0 || max_x < 0 || diff_count < total_px / 5000 {
-            self.img1 = Some(img2);
+        // 后续帧：检查是否还在滚动。两帧完全相同 = 用户停了或已到底。
+        let sy = self.start_y.max(0) as u32;
+        let sx = self.start_x.max(0) as u32;
+        let sw = ((self.end_x - self.start_x + 1).max(1)) as u32;
+
+        if sy >= img2.h as u32 || sx + sw > img1.w as u32 || sy >= img1.h as u32 {
             return;
         }
-        self.start_y = first_y;
-        self.start_x = min_x;
-        self.end_x = max_x;
-
-        let sy = first_y.max(0) as u32;
-        // 匹配带向两边扩展：至少占选区宽度 30%，避免只拿一小条做匹配而误判。
-        let diff_w = max_x - min_x + 1;
-        let want_sw = diff_w.max(img1.w * 30 / 100).max(16).min(img1.w);
-        let mut sx = min_x - (want_sw - diff_w) / 2;
-        if sx < 0 {
-            sx = 0;
+        let avail1 = img1.h - self.start_y;
+        let avail2 = img2.h - self.start_y;
+        if avail1 <= 0 || avail2 <= 0 {
+            return;
         }
-        if sx + want_sw > img1.w {
-            sx = img1.w - want_sw;
-        }
-        let sw = want_sw.max(1) as u32;
-
-        let strip_h = 160.min(img2.h - first_y).max(1) as u32;
+        let strip_h = 320.min(avail2).max(1) as u32;
         let (g1, g2) = match (
-            grayscale_region(img1, sx as u32, sy, sw, (img1.h - first_y) as u32),
-            grayscale_region(&img2, sx as u32, sy, sw, strip_h),
+            grayscale_region(img1, sx, sy, sw, avail1 as u32),
+            grayscale_region(&img2, sx, sy, sw, strip_h),
         ) {
             (Some(a), Some(b)) => (a, b),
             _ => return,
         };
-        let (y, err, second) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
+        let (y, _, _) = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
+        // 与原版一致：y==0 表示"没有新内容"。只用这一条判断，
+        // 之前的判别度/误差阈值把正常滚动也过滤掉了（长截图完全失效）。
+        if y == 0 {
+            return;
+        }
         let g1_rows = g1.len() as i32 / sw as i32;
-        // 检查要宽松：之前用 平均灰度差<3.5 + y>=4 + second>1.25*best 三重过滤，
-        // 正常滚动的帧全部被跳过 → 结果图始终是初始那张普通截图。
-        // 现在只保留两个底线：
-        //  a) 误差上限放宽到平均灰度差 < 20（容忍抗锯齿/平滑滚动/动态元素）
-        //  b) 判别度：最佳优于次佳 8% 即可（防止平坦 SSD 误匹配），门槛很低
-        let max_err = sw as u64 * strip_h as u64 * 400;
-        let discriminative = second.saturating_mul(100) > err.saturating_mul(108);
-        if y == 0 || err > max_err || y >= g1_rows || !discriminative {
-            self.img1 = Some(img2);
+        if y >= g1_rows {
+            return;
+        }
+        // 防固定画面被拉成长串：滚动量应稳定。
+        // 若某次匹配出的 y 远超上次（>3倍且>200px），几乎肯定是误匹配
+        // （固定列让 SSD 平坦，匹配器挑了个很远的位置），拒绝这一帧。
+        // 首次滚动不设上限（last_scroll==0）。
+        if self.last_scroll > 0 && y > self.last_scroll.saturating_mul(3).max(200) {
             return;
         }
 
+        // 拼接：paintStart = 结果高度 - (上一帧高度 - 匹配偏移 - 差异起始行)
         let result = self.img_result.as_ref().unwrap();
         let paint_start = result.h - (img1.h - y - self.start_y);
-        let new_h = paint_start + (img2.h - self.start_y);
+        if paint_start < 0 || paint_start > result.h {
+            return;
+        }
+        let new_h = paint_start + avail2;
         let new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
+        let src = Rect::new(0, self.start_y, img2.w, avail2);
         img2.blit_to(new_img.hdc, 0, paint_start, &src);
         self.img1 = Some(img2);
         self.img_result = Some(new_img);
+        self.last_scroll = y;
         self.invalidate_all();
     }
 
