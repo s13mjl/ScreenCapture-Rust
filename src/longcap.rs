@@ -26,6 +26,8 @@ const TIMER_TOP: usize = 9;
 
 /// 用户自己滚动时，由全局低级鼠标钩子把这个消息投给长截图窗口
 const WM_APP_SCROLL: u32 = 0x8000 + 0x42;
+/// 把独立预览窗口句柄写回 LongCap 对象
+const WM_APP_SET_PREVIEW: u32 = 0x8000 + 0x57;
 
 static mut MOUSE_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
 static mut HOOK_OWNER: HWND = HWND(std::ptr::null_mut());
@@ -107,6 +109,12 @@ pub struct LongCap {
     cap_started: bool,
     /// 抓帧定时器是否已在等待（节流：连续滚动时不再重置，保证每 90ms 抓一帧）
     cap_timer_pending: bool,
+    /// 独立预览窗口句柄（复刻微信 update_preview：预览不在主遮罩窗口上）
+    preview_hwnd: HWND,
+    /// 上次推给预览窗口的结果图高度，避免每次 paint 都缩放整张长图
+    preview_last_h: i32,
+    /// 预览窗口是否已经定位过（工具条位置确定后定位一次）
+    preview_placed: bool,
 }
 
 pub fn create() -> Option<HWND> {
@@ -148,6 +156,9 @@ pub fn create() -> Option<HWND> {
         end_x: -1,
         cap_started: false,
         cap_timer_pending: false,
+        preview_hwnd: HWND::default(),
+        preview_last_h: -1,
+        preview_placed: false,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -165,7 +176,14 @@ pub fn create() -> Option<HWND> {
     if hwnd.is_invalid() {
         return None;
     }
-    window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{}", hwnd.0, w, h));
+    // 复刻微信 SpliceWorker::update_preview：预览用独立窗口，
+    // 该窗口设 WDA_EXCLUDEFROMCAPTURE（排除自身 HWND），不会进结果图
+    let preview_hwnd = crate::longcap_preview::create().unwrap_or_default();
+    // Window::create 把 handler 存在窗口UserData，这里用消息异步把句柄写回主窗口对象
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_SET_PREVIEW, WPARAM(0), LPARAM(preview_hwnd.0 as isize));
+    }
+    window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{} preview={:?}", hwnd.0, w, h, preview_hwnd.0));
     unsafe {
         let _ = PostMessageW(Some(hwnd), window::WM_APP_INIT, WPARAM(0), LPARAM(0));
     }
@@ -246,20 +264,23 @@ impl LongCap {
                 g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
             }
 
-            // 结果缩略图：按"宽度 + 高度"双重限制等比缩放，并钳制在屏幕内。
-            // 原实现只按宽度缩放，长图高度几万像素 → 缩略图高度巨大，
-            // 整块画到屏幕上方之外（"预览画面看不到"）。
-            if self.bar.is_some() {
+            // 结果缩略图：复刻微信 SpliceWorker::update_preview —— 画在独立窗口，
+            // 不在主遮罩窗口的 surface 上。主窗口是 BitBlt 抓得到的分层窗口，
+            // 预览画在这里会进结果图；独立窗口设了 WDA_EXCLUDEFROMCAPTURE，
+            // 从机制上排除，不需要任何抹除/恢复时序技巧。
+            let preview_changed = self.img_result.as_ref()
+                .map(|r| r.h != self.preview_last_h).unwrap_or(false);
+            if self.bar.is_some() && !self.preview_hwnd.is_invalid()
+                && (preview_changed || !self.preview_placed) {
                 if let Some(res) = self.img_result.as_ref() {
                     let bar = self.bar.as_ref().unwrap();
                     let max_w = bar.w.max(1) as f32;
-                    // 缩略图最高占屏幕高度的 45%，且不能把工具条顶出屏幕
                     let max_h = ((self.h as f32) * 0.45).max(80.0);
                     let k = (max_w / res.w.max(1) as f32).min(max_h / res.h.max(1) as f32);
                     let tw = (res.w as f32 * k).round().max(1.0) as i32;
                     let th = (res.h as f32 * k).round().max(1.0) as i32;
 
-                    // 优先放在工具条正上方；上方空间不够就放下方；再钳制到屏幕内
+                    // 优先放工具条正上方，空间不够放下方，再钳制到屏幕内
                     let gap = (3.0 * s) as i32;
                     let mut tx = bar.x + (bar.w - tw) / 2;
                     let mut ty = bar.y - th - gap;
@@ -268,11 +289,15 @@ impl LongCap {
                     }
                     tx = tx.clamp(0, (self.w - tw).max(0));
                     ty = ty.clamp(0, (self.h - th).max(0));
-                    let dst = Rect::new(tx, ty, tw, th);
-                    g.draw_image(res, &dst, &Rect::new(0, 0, res.w, res.h));
-                    // 缩略图细边框，便于和背景区分
-                    let pen = Pen::new(0xFF16_76FF, 1.0 * s);
-                    g.draw_rect_i(&pen, &dst);
+
+                    // 缩放好缩略图交给独立预览窗口（窗口自己画边框）
+                    let scaled = crate::win32::gdi::scale_bitmap(res, tw, th);
+                    crate::longcap_preview::update(
+                        self.preview_hwnd, scaled,
+                        tx + self.ox, ty + self.oy, tw, th,
+                    );
+                    self.preview_last_h = res.h;
+                    self.preview_placed = true;
                 }
             }
 
@@ -648,20 +673,64 @@ impl LongCap {
             // 手动滚动：没有新内容就什么都不做（不提示、不停止，由用户自己决定何时保存）
             return;
         }
+        // 复刻微信 SpliceWorker::handle_splice_pimxap(pixmap, offset, splice_id)：
+        // 只把"新滚入的 offset 行"追加到结果图末尾，绝不覆盖已有内容。
+        // 原实现 paint_start + src(img2[start_y..]) 每次覆盖 400+ 行旧内容，
+        // 固定悬浮元素和各段内容被反复重贴 → 用户看到的"固定界面重复"。
         let result = self.img_result.as_ref().unwrap();
-        let paint_start = result.h - (img1.h - y - self.start_y);
-        let new_h = paint_start + (img2.h - self.start_y);
-        let new_img = Bitmap::new(result.w, new_h);
+        let (src_top_i, d) = wechat_append_rows(img2.h, y); // 微信 offset
+        let src_top = src_top_i as usize;
+        // 微信 max_height 封顶（原版 20000 行），防止长图无限增长
+        const MAX_HEIGHT: i32 = 20000;
+        if result.h + d > MAX_HEIGHT {
+            return;
+        }
+        let new_h = result.h + d;
+        let mut new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-        // 新抓取的底部
-        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
-        img2.blit_to(new_img.hdc, 0, paint_start, &src);
+
+        // 追加区 = img2 底部 d 行（真正新滚入的内容）。
+        // 逐像素 is_same 去重：若某像素与上一帧同屏幕位置完全相同，
+        // 说明是固定悬浮元素（位移为0，微信语义下只保留首帧那份），
+        // 用该行背景色填充而不是重复贴入。
+        {
+            let w = img2.w as usize;
+            let p1 = img1.pixels();
+            let p2 = img2.pixels();
+            let dst = new_img.pixels_mut();
+            let dst_top = result.h as usize;
+            for r in 0..d as usize {
+                let srow = (src_top + r) * w;
+                let drow = (dst_top + r) * w;
+                // 上一帧同屏幕位置的对应行：滚动 d 后，img2 底部行对应 img1 的 (H-d+r) 行
+                let prow = srow; // 用 img2 同位置做参照（固定元素在 img1/img2 同位置相同）
+                for c in 0..w {
+                    let v = p2[srow + c];
+                    // 固定像素判定：与上一帧同位置像素一致
+                    let is_fixed = p1[prow + c] == v;
+                    if is_fixed {
+                        // 位移为0（固定悬浮元素）：不重复贴入，
+                        // 延续结果图中"上一行同列"的像素（即该位置上方的背景），
+                        // 绝不能用行首像素色刷整行 —— 那会产生黑块。
+                        let above = if dst_top + r > 0 {
+                            drow - w
+                        } else {
+                            drow
+                        };
+                        dst[drow + c] = dst[above + c];
+                    } else {
+                        dst[drow + c] = v;
+                    }
+                }
+            }
+        }
         self.img1 = Some(img2);
         self.img_result = Some(new_img);
         self.invalidate_all();
     }
 
     fn save_clipboard(&mut self) {
+        crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
             util::img_to_clipboard(img);
@@ -670,6 +739,7 @@ impl LongCap {
     }
 
     fn save_file(&mut self) {
+        crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
             if util::save_to_file(img) {
@@ -679,6 +749,7 @@ impl LongCap {
     }
 
     fn pin(&mut self) {
+        crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         let Some(img) = self.img_result.as_ref() else {
             return;
@@ -724,6 +795,15 @@ fn grayscale_region(
         }
     }
     Some(out)
+}
+
+/// 复刻微信 splice：计算追加区。
+/// prev/cur 是相邻两帧的灰度行数据（宽 w），d 是 get_offset 求得的滚动量。
+/// 返回 (源起始行, 追加行数)。追加区就是 cur 的底部 d 行 —— 真正新滚入的内容。
+/// 微信语义：只追加 offset 行，不覆盖旧内容；位移为0的固定区由调用方去重。
+fn wechat_append_rows(cur_h: i32, offset: i32) -> (i32, i32) {
+    let d = offset.max(0).min(cur_h);
+    (cur_h - d, d)
 }
 
 /// 在 g1 中找出与 g2 最相似的起始行（SSD 最小），多线程
@@ -964,6 +1044,10 @@ impl Handler for LongCap {
                     window::log("longcap 首次 paint 完成");
                     LRESULT(0)
                 }
+                WM_APP_SET_PREVIEW => {
+                    self.preview_hwnd = HWND(lp.0 as *mut core::ffi::c_void);
+                    LRESULT(0)
+                }
                 WM_APP_SCROLL => {
                     // 用户滚动了滚轮：节流抓帧。
                     // 之前每次滚轮都 KillTimer + SetTimer（防抖），连续滚动时定时器被无限
@@ -1001,6 +1085,7 @@ impl Handler for LongCap {
                 }
                 WM_CLOSE => {
                     uninstall_scroll_hook();
+                    crate::longcap_preview::close(self.preview_hwnd);
                     crate::win32::app::quit(exit_code::CLOSE);
                     LRESULT(0)
                 }
@@ -1014,7 +1099,7 @@ impl Handler for LongCap {
 
 #[cfg(test)]
 mod tests {
-    use super::find_most_similar;
+    use super::{find_most_similar, wechat_append_rows};
 
     /// 生成可复现的花纹，避免相邻行相似导致误匹配
     fn pattern(w: usize, h: usize) -> Vec<u8> {
@@ -1025,6 +1110,20 @@ mod tests {
             }
         }
         v
+    }
+
+    /// 复刻微信 splice：只追加 offset 行，不覆盖旧内容。
+    #[test]
+    fn wechat_splice_appends_only_offset_rows() {
+        let h = 600;
+        for off in [0, 1, 60, 300, 600] {
+            let (src_top, d) = wechat_append_rows(h, off);
+            assert_eq!(d, off, "追加行数应等于 offset");
+            assert_eq!(src_top + d, h, "追加区应正好是 cur 底部");
+        }
+        // 越界钳制
+        assert_eq!(wechat_append_rows(100, 150), (0, 100));
+        assert_eq!(wechat_append_rows(100, -5), (100, 0));
     }
 
     #[test]

@@ -175,20 +175,27 @@
 
 A. **BitBlt 能抓到分层窗口**：独立 Win32 实验证实 `GetDC(NULL)+BitBlt(SRCCOPY)`
    会抓到 `WS_EX_LAYERED` 窗口内容，加 `WS_EX_TRANSPARENT` 或 `CAPTUREBLT`
-   都不例外。所以画在长截图遮罩窗口上的预览缩略图**可能进结果图**。
-   若要排除：`SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`
-   （Win10 2004+），实验证实设置后 BitBlt 完全抓不到该窗口、窗口对用户仍可见。
-   **当前代码在 longcap::create() 里保留了这一行。**
+   都不例外。所以画在长截图遮罩窗口上的预览缩略图**会进结果图**。
 
 B. **"抓屏前抹除预览+抓完重绘恢复"方案作废**：全屏 UpdateLayeredWindow 与
    DWM 合成存在时序竞态，全屏尺寸下抹除不生效（截出的图仍带预览方框）；
    每帧两次全屏重绘造成预览闪烁；快照方案还引入过"底部黑块"回归。
    123057e~1406ef4 之间的多轮抹除/快照实现已全部回滚，不要再尝试。
 
-C. **匹配条带高度 strip_h 决定搜索范围** `search = avail1 - strip_h + 1`：
-   数值模拟证实 320 时（屏高600、start_y=100）滚动 250/300/400px 全部
-   误判成小 y → 固定画面反复粘贴；160（原版值）时约 341px 内正确。
-   123057e 用 160，保持不动。
+C. **WDA_EXCLUDEFROMCAPTURE 只能加在独立小窗口**：把它加在每 90ms
+   全屏 UpdateLayeredWindow 的遮罩窗口上会导致长截图卡死（用户实测）。
+   微信的做法是加在独立预览窗口上（SetExcludeHwnds + update_preview），
+   小窗口低频更新，不卡死 —— 已按此复刻（longcap_preview.rs）。
 
-D. **拼接公式本身正确**：`paint_start = result.h - (img1.h - y - start_y)`，
-   模拟验证多次拼接增量为 y、无断裂无重复；问题只可能出在匹配 y 不准。
+D. **拼接公式 paint_start + src(img2[start_y..]) 是错的**：数值分析证实
+   它每次覆盖 400+ 行旧内容（src 高 H-start_y=500，真正新内容只有 d=60 行），
+   覆盖区把固定元素和各段内容反复重贴 → "固定界面重复"的真正根因，
+   与匹配 y 准不准无关。微信 `splice_pixmap(pixmap, offset, splice_id)`
+   只追加 offset 行、不覆盖旧内容 —— 已按此复刻（wechat_append_rows）。
+
+E. **微信机制的复刻对照**（见 微信滚动截图实现分析.html）：
+   GrabWorker/SetExcludeHwnds → 独立预览窗口 + WDA；
+   OpenCVWorker/is_same/get_offset → find_most_similar + y==0；
+   SpliceWorker/splice_pixmap(offset) → wechat_append_rows 只追加 d 行 +
+   逐像素 is_same 去重（位移为0的固定元素只保留一份）；
+   max_height → 20000 行封顶。
