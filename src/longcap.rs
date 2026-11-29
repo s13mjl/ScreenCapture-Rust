@@ -647,20 +647,36 @@ impl LongCap {
             let p1 = img1.pixels();
             let p2 = img2.pixels();
             let w = img1.w;
-            for y in 0..img1.h {
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    if p1[row + x as usize] != p2[row + x as usize] {
-                        if first_y == -1 {
-                            first_y = y;
-                        }
-                        if x < min_x {
-                            min_x = x;
-                        }
-                        if x > max_x {
-                            max_x = x;
-                        }
+            // 逐行/逐列差异计数。硬证据：原版用"第一个差异像素"定 start_y，
+            // 固定标题栏里只要有一个动态像素(时钟/光标)，start_y 就被拉到
+            // 顶部，固定栏被当成滚动内容每帧重贴 → "固定界面重复"。
+            let mut row_diff = vec![0usize; img1.h as usize];
+            let mut col_diff = vec![0usize; w as usize];
+            for y in 0..img1.h as usize {
+                let row = y * w as usize;
+                for x in 0..w as usize {
+                    if p1[row + x] != p2[row + x] {
+                        row_diff[y] += 1;
+                        col_diff[x] += 1;
                     }
+                }
+            }
+            // start_y: 第一行"大部分像素都变了"的行（滚动内容起始）。
+            // 阈值 30% 行宽：正常滚动行几乎整行变化，单个动态像素远达不到。
+            let row_th = (w as usize * 30 / 100).max(1);
+            for y in 0..img1.h as usize {
+                if row_diff[y] >= row_th {
+                    first_y = y as i32;
+                    break;
+                }
+            }
+            // 差异列区间：差异像素最多的连续列，用于匹配时避开固定列
+            let peak = col_diff.iter().copied().max().unwrap_or(0);
+            let col_th = (peak / 3).max(1);
+            for (x, &c) in col_diff.iter().enumerate() {
+                if c >= col_th {
+                    if (x as i32) < min_x { min_x = x as i32; }
+                    if (x as i32) > max_x { max_x = x as i32; }
                 }
             }
             if first_y == -1 || max_x < 0 {
@@ -695,59 +711,32 @@ impl LongCap {
             self.img1 = Some(img2);
             return;
         }
-        // 复刻微信 SpliceWorker::handle_splice_pimxap(pixmap, offset, splice_id)：
-        // 只把"新滚入的 offset 行"追加到结果图末尾，绝不覆盖已有内容。
-        // 原实现 paint_start + src(img2[start_y..]) 每次覆盖 400+ 行旧内容，
-        // 固定悬浮元素和各段内容被反复重贴 → 用户看到的"固定界面重复"。
+        // 恢复原版 WinLong.cpp 的覆盖式拼接（硬证据）：
+        //   img3 = img2.copy(0, startY, img2.width(), img2.height()-startY)
+        //   drawImage(0, paintStart, img3)
+        // 覆盖式每帧用最新帧重画结果图尾部约 (H-y-startY) 行，
+        // 能自愈 y 的小误差；上一版改成"只追加 y 行不覆盖"后失去自愈能力，
+        // 一旦某帧 y 偏一点就永久错位并逐帧累积（用户截图的上下+左右错位）。
+        // 固定区域不重复由 start_y（行差异率，已排除固定栏）保证，
+        // 不再依赖"不覆盖"这个手段。
         let result = self.img_result.as_ref().unwrap();
-        let (src_top_i, d) = wechat_append_rows(img2.h, y); // 微信 offset
-        let src_top = src_top_i as usize;
-        // 微信 max_height 封顶（原版 20000 行），防止长图无限增长
-        const MAX_HEIGHT: i32 = 20000;
-        if result.h + d > MAX_HEIGHT {
+        let paint_start = result.h - (img1.h - y - self.start_y);
+        if paint_start < 0 || paint_start > result.h {
             return;
         }
-        let new_h = result.h + d;
-        let mut new_img = Bitmap::new(result.w, new_h);
-        result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-
-        // 追加区 = img2 底部 d 行（真正新滚入的内容）。
-        // 逐像素 is_same 去重：若某像素与上一帧同屏幕位置完全相同，
-        // 说明是固定悬浮元素（位移为0，微信语义下只保留首帧那份），
-        // 用该行背景色填充而不是重复贴入。
-        {
-            let w = img2.w as usize;
-            let p1 = img1.pixels();
-            let p2 = img2.pixels();
-            let dst = new_img.pixels_mut();
-            let dst_top = result.h as usize;
-            for r in 0..d as usize {
-                let srow = (src_top + r) * w;
-                let drow = (dst_top + r) * w;
-                // 上一帧同屏幕位置的对应行：滚动 d 后，img2 底部行对应 img1 的 (H-d+r) 行
-                let prow = srow; // 用 img2 同位置做参照（固定元素在 img1/img2 同位置相同）
-                for c in 0..w {
-                    let v = p2[srow + c];
-                    // 固定像素判定：与上一帧同位置像素一致
-                    let is_fixed = p1[prow + c] == v;
-                    if is_fixed {
-                        // 位移为0（固定悬浮元素）：不重复贴入，
-                        // 延续结果图中"上一行同列"的像素（即该位置上方的背景），
-                        // 绝不能用行首像素色刷整行 —— 那会产生黑块。
-                        let above = if dst_top + r > 0 {
-                            drow - w
-                        } else {
-                            drow
-                        };
-                        dst[drow + c] = dst[above + c];
-                    } else {
-                        dst[drow + c] = v;
-                    }
-                }
-            }
+        // 微信 max_height 封顶（原版 20000 行）
+        const MAX_HEIGHT: i32 = 20000;
+        if paint_start + (img2.h - self.start_y) > MAX_HEIGHT {
+            return;
         }
+        let new_h = paint_start + (img2.h - self.start_y);
+        let new_img = Bitmap::new(result.w, new_h);
+        result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
+        // 整幅宽度覆盖（原版 img3）：这是自愈错位的关键。
+        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
+        img2.blit_to(new_img.hdc, 0, paint_start, &src);
         self.img1 = Some(img2);
-        window::log(&format!("cap_step: STITCHED d={d} result {} -> {}", new_h-d, new_h));
+        window::log(&format!("cap_step: STITCHED y={y} paint_start={paint_start} result {} -> {}", result.h, new_h));
         self.img_result = Some(new_img);
         self.invalidate_all();
     }
