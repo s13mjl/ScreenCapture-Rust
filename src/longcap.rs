@@ -691,11 +691,12 @@ impl LongCap {
         let bg = {
             use std::collections::HashMap;
             let mut counts: HashMap<u32, usize> = HashMap::new();
-            // 从固定列(offset=0)的当前帧顶部取样 —— 固定列通常是页面白底/边框，
-            // 绝不能用首行(那是浏览器标签栏/标题，颜色复杂)。
+            // 从"滚动内容列"(offs>0)顶部取样众数 = 页面白底。
+            // 硬证据(c19bf11)：从固定列取样会取到浏览器灰边框(228,228,229)
+            // 铺满追加区 → 灰色长条。滚动内容列顶部才是页面背景。
             let mut n = 0usize;
             for c in 0..w {
-                if offs[c] == 0 && n < 2000 {
+                if offs[c] > 0 && n < 4000 {
                     *counts.entry(p2[c] | 0xFF00_0000).or_insert(0) += 1;
                     n += 1;
                 }
@@ -822,10 +823,12 @@ fn wechat_is_same(prev: &[u32], cur: &[u32], stride: usize) -> bool {
     }
 }
 
-/// 微信 get_offset：逐列求位移。
-/// 对每列 c，在 prev 同列中搜索 cur[r0] 的内容出现在哪一行，得到位移 d
-/// （cur 行 r 的内容 = prev 行 r+d 的内容，即内容上移 d）。
-/// 返回每列的 offset；位移为 0 的列 = 固定区（微信语义：只保留一份）。
+/// 微信 get_offset：求相邻帧的滚动位移。
+/// 硬证据：上一版用"逐列8行精确相等块匹配+列间投票归零"，
+/// B站 JPEG 封面/抗锯齿让精确匹配几乎全失败 → 滚动列被误判为固定列
+/// → 追加区大片填背景 → 用户截图 y=560/600 处近白 87.6%（信息丢失）。
+/// 修正：逐列用灰度 SSD 找位移（容忍压缩噪声），再取列间众数；
+/// 固定列判定独立进行，绝不因"匹配失败"就抹掉内容。
 fn wechat_get_offsets(
     prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: usize,
 ) -> Vec<i32> {
@@ -833,45 +836,51 @@ fn wechat_get_offsets(
     if prev.len() != w * h || cur.len() != w * h {
         return offs;
     }
-    // 块匹配：每列取连续 BLOCK 行的像素序列作特征，避免单像素在白底区域
-    // 误命中 d=1。连续多行一起匹配，纯色列仍可能误判，下面再用"列间投票"
-    // 只接受与主流位移一致的列。
-    const BLOCK: usize = 8;
-    let r0 = h * 2 / 3; // 探针起点(避开顶部吸顶栏)
-    if r0 + BLOCK >= h {
-        return offs;
-    }
+    // 1) 先判定固定列：95% 采样像素两帧完全相同 = 固定（不滚动）列。
+    //    必须先判固定列，否则固定列的"任意 d 都相似"会用 d=1 污染位移众数。
+    let mut is_fixed = vec![false; w];
     for c in 0..w {
-        let tpl: Vec<u32> = (0..BLOCK).map(|k| cur[(r0 + k) * w + c]).collect();
-        let limit = (h - BLOCK - r0).min(max_shift);
-        for d in 1..=limit {
-            let mut ok = true;
-            for k in 0..BLOCK {
-                if prev[(r0 + d + k) * w + c] != tpl[k] {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                offs[c] = d as i32;
-                break;
-            }
+        let mut same = 0usize;
+        let mut n = 0usize;
+        for y in (0..h).step_by(4) {
+            n += 1;
+            if prev[y * w + c] == cur[y * w + c] { same += 1; }
         }
+        is_fixed[c] = n > 0 && same * 100 >= n * 95;
     }
-    // 列间投票：主位移 = 众数；偏离主位移超过 2px 的列视为误判，
-    // 归零(当作固定列，不追加)。这样白底误判的 d=1 不会污染结果。
-    let main = {
-        use std::collections::HashMap;
-        let mut counts: HashMap<i32, usize> = HashMap::new();
-        for &o in &offs { if o > 0 { *counts.entry(o).or_insert(0) += 1; } }
-        counts.into_iter().max_by_key(|(_, n)| *n).map(|(o, _)| o).unwrap_or(0)
+
+    let gray = |p: u32| -> u8 {
+        let r = (p >> 16) & 0xFF;
+        let g = (p >> 8) & 0xFF;
+        let b = p & 0xFF;
+        ((r * 299 + g * 587 + b * 114) / 1000) as u8
     };
-    if main > 0 {
-        for o in offs.iter_mut() {
-            if *o > 0 && (*o - main).abs() > 2 {
-                *o = 0; // 误判列归零
+    // 2) 只对"非固定列"求位移众数（固定列内容不变，任何 d 都近似匹配）
+    let r0 = h * 3 / 5;
+    let rows = 16usize.min(h - r0);
+    let limit = (h - rows - r0).min(max_shift);
+    let mut counts = std::collections::HashMap::new();
+    for c in 0..w {
+        if is_fixed[c] { continue; }
+        let mut best = 0usize;
+        let mut best_err = u64::MAX;
+        for d in 1..=limit {
+            let mut err: u64 = 0;
+            for k in 0..rows {
+                let a = gray(prev[(r0 + d + k) * w + c]) as i32;
+                let b = gray(cur[(r0 + k) * w + c]) as i32;
+                let diff = a - b;
+                err += (diff * diff) as u64;
             }
+            if err < best_err { best_err = err; best = d; }
         }
+        if best > 0 { *counts.entry(best).or_insert(0usize) += 1; }
+    }
+    let main = counts.into_iter().max_by_key(|(_, n)| *n).map(|(v, _)| v).unwrap_or(0);
+    if main == 0 { return offs; }
+    // 3) 固定列 offset=0；其余列用主位移（绝不因匹配失败抹掉内容）
+    for c in 0..w {
+        offs[c] = if is_fixed[c] { 0 } else { main as i32 };
     }
     offs
 }
@@ -1139,6 +1148,11 @@ impl Handler for LongCap {
                 }
                 WM_APP_SET_PREVIEW => {
                     self.preview_hwnd = HWND(lp.0 as *mut core::ffi::c_void);
+                    // 句柄是异步送达的：之前 paint() 可能因 hwnd 无效跳过预览。
+                    // 收到句柄后强制重画一次，否则预览永远不显示。
+                    self.preview_last_h = -1;
+                    self.preview_placed = false;
+                    self.paint();
                     LRESULT(0)
                 }
                 WM_APP_SCROLL => {
@@ -1241,13 +1255,18 @@ mod tests {
     #[test]
     fn wechat_get_offsets_distinguishes_fixed_and_scrolling() {
         let (w, h, d) = (40usize, 100usize, 12usize);
-        // prev: 左半固定(F+行号), 右半滚动(C+行号)
+        // 每行用伪随机纹理，模拟真实页面(相邻行差异大，避免 d=1 假匹配)
+        let tex = |row: usize, col: usize| -> u32 {
+            let v = ((row * 37 + col * 91 + row * col * 7) % 200) as u32;
+            0xFF00_0000 | (v << 16) | (v << 8) | v
+        };
+        // prev: 左半固定(不随滚动变), 右半是内容行 r
         let prev: Vec<u32> = (0..h).flat_map(|r|
-            (0..w).map(|c| if c < w/2 { 1000 + r as u32 } else { 2000 + r as u32 }).collect::<Vec<_>>()
+            (0..w).map(|c| if c < w/2 { tex(0, c) } else { tex(r, c) }).collect::<Vec<_>>()
         ).collect();
-        // cur: 左半不变(固定), 右半内容上移 d
+        // cur: 左半不变(固定), 右半内容上移 d (屏幕行 r 显示内容行 r+d)
         let cur: Vec<u32> = (0..h).flat_map(|r|
-            (0..w).map(|c| if c < w/2 { 1000 + r as u32 } else { 2000 + (r + d) as u32 }).collect::<Vec<_>>()
+            (0..w).map(|c| if c < w/2 { tex(0, c) } else { tex(r + d, c) }).collect::<Vec<_>>()
         ).collect();
         let offs = wechat_get_offsets(&prev, &cur, w, h, 50);
         // 固定列(c<20) offset 应为 0
