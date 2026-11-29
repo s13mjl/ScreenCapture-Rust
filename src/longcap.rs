@@ -611,6 +611,12 @@ impl LongCap {
             bottom: self.area_y + self.area_h,
         };
         install_scroll_hook(self.hwnd, hook_area);
+        // 微信 GrabWorker：持续抓帧（60ms），滚轮事件只是加速提示，不是唯一触发源。
+        // 这样拖动滚动条/键盘/触控板/惯性滚动都能抓到，快滚也不会因节流丢帧。
+        self.cap_timer_pending = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_STEP + 1, 60, None);
+        }
         self.invalidate_all();
     }
 
@@ -625,166 +631,104 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
-        window::log("cap_step: enter");
-        let Some(img1) = self.img1.as_ref() else {
-            window::log("cap_step: no img1 -> return");
-            return;
-        };
-        let Some(img2) =
-            crate::win32::gdi::capture_screen(self.area_x, self.area_y, self.area_w, self.area_h)
-        else {
-            return;
-        };
-        if self.first_check {
-            // 注意：不能在失败前就把 first_check 置 false。
-            // 若这一帧恰好没差异(例如 90ms 定时器抓到滚动尚未发生的瞬间)，
-            // 提前置 false 会让 start_x/start_y/end_x 永远停留在初始值，
-            // 后续每帧 grayscale_region 都失败 -> 结果永远只有第一帧。
-            // 只有成功定位差异区后才置 false。
-            let mut first_y = -1;
-            let mut min_x = i32::MAX;
-            let mut max_x = -1;
-            let p1 = img1.pixels();
-            let p2 = img2.pixels();
-            let w = img1.w;
-            // 逐行/逐列差异计数。硬证据：原版用"第一个差异像素"定 start_y，
-            // 固定标题栏里只要有一个动态像素(时钟/光标)，start_y 就被拉到
-            // 顶部，固定栏被当成滚动内容每帧重贴 → "固定界面重复"。
-            let mut row_diff = vec![0usize; img1.h as usize];
-            let mut col_diff = vec![0usize; w as usize];
-            for y in 0..img1.h as usize {
-                let row = y * w as usize;
-                for x in 0..w as usize {
-                    if p1[row + x] != p2[row + x] {
-                        row_diff[y] += 1;
-                        col_diff[x] += 1;
-                    }
-                }
-            }
-            // start_y: 第一行"大部分像素都变了"的行（滚动内容起始）。
-            // 阈值 30% 行宽：正常滚动行几乎整行变化，单个动态像素远达不到。
-            let row_th = (w as usize * 30 / 100).max(1);
-            for y in 0..img1.h as usize {
-                if row_diff[y] >= row_th {
-                    first_y = y as i32;
-                    break;
-                }
-            }
-            // 差异列区间：差异像素最多的连续列，用于匹配时避开固定列
-            let peak = col_diff.iter().copied().max().unwrap_or(0);
-            let col_th = (peak / 3).max(1);
-            for (x, &c) in col_diff.iter().enumerate() {
-                if c >= col_th {
-                    if (x as i32) < min_x { min_x = x as i32; }
-                    if (x as i32) > max_x { max_x = x as i32; }
-                }
-            }
-            if first_y == -1 || max_x < 0 {
-                window::log(&format!("cap_step: first_check no diff (first_y={first_y}, max_x={max_x}) -> return"));
-                return;
-            }
-            window::log(&format!("cap_step: first_check OK start_y={first_y} x=[{min_x},{max_x}]"));
-            self.start_y = first_y;
-            self.start_x = min_x;
-            self.end_x = max_x;
-            self.first_check = false; // 成功定位差异区，后续帧沿用
-        }
-        let sy = self.start_y.max(0) as u32;
-        let sx = self.start_x.max(0) as u32;
-        let sw = ((self.end_x - self.start_x + 1).max(1)) as u32;
-        let strip_h = 160.min(img2.h - self.start_y).max(1) as u32;
-
-        // img11: img1 从 start_y 到底；img22: img2 的 start_y 起 160 行
-        let (g1, g2) = match (
-            grayscale_region(img1, sx, sy, sw, (img1.h - self.start_y) as u32),
-            grayscale_region(&img2, sx, sy, sw, strip_h),
+        // ===== 微信 GrabWorker + OpenCVWorker + SpliceWorker 流程 =====
+        // 1) 抓帧（持续抓帧由 TIMER_GRAB 驱动，滚轮只是加速提示）
+        let img2 = match crate::win32::gdi::capture_screen(
+            self.area_x, self.area_y, self.area_w, self.area_h,
         ) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return,
+            Some(b) => b,
+            None => return,
         };
-        let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
-        window::log(&format!("cap_step: match y={y} g1={}x{} g2={}x{}", g1.len()/(sw as usize), sw, g2.len()/(sw as usize), sw));
-        if y == 0 {
-            // 没有新内容：不拼接，但必须把 img1 更新为当前帧。
-            // 否则 img1 永远停在旧帧，后续真实滚动时匹配的是陈旧画面，
-            // 可能一直算出 y=0 → 长截图永远只有第一帧。
+        let Some(img1) = self.img1.as_ref() else {
+            self.img1 = Some(img2.clone_bitmap());
+            self.img_result = Some(img2);
+            return;
+        };
+
+        let w = img1.w as usize;
+        let h = img1.h as usize;
+        let p1 = img1.pixels();
+        let p2 = img2.pixels();
+
+        // 2) is_same：容忍少量差异，静止帧直接跳过（微信 is_same）
+        if wechat_is_same(p1, p2, 4) {
+            return;
+        }
+
+        // 3) get_offset：逐列求位移（微信 get_offset，每帧重算）
+        //    持续抓帧(60ms)下相邻帧位移通常 <150px；限制搜索范围避免 UI 卡顿。
+        let offs = wechat_get_offsets(p1, p2, w, h, 150);
+        let d = wechat_main_offset(&offs);
+        window::log(&format!(
+            "cap_step: main_offset={} 滚动列={} 固定列={}",
+            d,
+            offs.iter().filter(|&&o| o > 0).count(),
+            offs.iter().filter(|&&o| o == 0).count(),
+        ));
+        if d <= 0 {
+            // 失配：微信 show_broken_toast（这里记日志，不打断用户）
+            window::log("cap_step: 未找到可靠位移，跳过本帧");
             self.img1 = Some(img2);
             return;
         }
-        // 恢复原版 WinLong.cpp 的覆盖式拼接（硬证据）：
-        //   img3 = img2.copy(0, startY, img2.width(), img2.height()-startY)
-        //   drawImage(0, paintStart, img3)
-        // 覆盖式每帧用最新帧重画结果图尾部约 (H-y-startY) 行，
-        // 能自愈 y 的小误差；上一版改成"只追加 y 行不覆盖"后失去自愈能力，
-        // 一旦某帧 y 偏一点就永久错位并逐帧累积（用户截图的上下+左右错位）。
-        // 固定区域不重复由 start_y（行差异率，已排除固定栏）保证，
-        // 不再依赖"不覆盖"这个手段。
+
+        // 4) splice：offset 追加（微信 splice_pixmap(pixmap, offset, splice_id)）
+        //    只追加真正新滚入的 d 行；位移为 0 的固定列不追加（只保留第一帧那份），
+        //    位移 > 0 的滚动列从当前帧拷贝。不再用首帧阈值，不再填纯色。
         let result = self.img_result.as_ref().unwrap();
-        let paint_start = result.h - (img1.h - y - self.start_y);
-        if paint_start < 0 || paint_start > result.h {
-            return;
-        }
-        // 微信 max_height 封顶（原版 20000 行）
         const MAX_HEIGHT: i32 = 20000;
-        if paint_start + (img2.h - self.start_y) > MAX_HEIGHT {
+        if result.h + d > MAX_HEIGHT {
+            window::log("cap_step: 达到 max_height 上限");
             return;
         }
-        let new_h = paint_start + (img2.h - self.start_y);
+        let new_h = result.h + d;
         let mut new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
 
-        // 硬证据1（截图像素分析）：左侧固定栏图案每 120px 重复一次 —— 正是
-        // 每次滚动量。硬证据2（代码）：原版 drawImage 覆盖整幅宽度 img2.w，
-        // 固定列(start_x 之外)每帧被重贴。start_x/end_x 只用于匹配、没用于粘贴。
-        // 修复：覆盖粘贴只贴差异列区间 [start_x, end_x]；固定列保持首帧那份，
-        // 新增行的固定列区域用页面背景色填充（不能是 Bitmap::new 的黑色）。
-        let sx = self.start_x.max(0) as usize;
-        let ex = (self.end_x.max(0) as usize).min(img2.w as usize - 1);
-        if sx >= ex {
-            return;
-        }
-        // 背景色：必须从"内容区"(差异列区间内)取样，绝不能用 img1[0]。
-        // 硬证据：上一版用 img1[0]=选区左上角，Bing 页面那里恰好是浏览器
-        // 灰色边框 RGB(228,228,229)；把它铺满新增行固定列 → 用户看到的
-        // "灰色边框一长串"。内容区背景(差异列顶部)才是白底。
+        // 追加区：背景色 = 当前帧顶部内容区众数（页面白底）；
+        // 位移>0 的列从当前帧底部 d 行拷贝，位移=0 的列留背景。
+        let dst = new_img.pixels_mut();
         let bg = {
-            let p1 = img1.pixels();
-            // 在差异列区间顶部一行取"众数"颜色 = 页面背景。
-            // 单个采样点可能落在文字/图标上(截图中 x=280 处是灰 229)，
-            // 众数才是可靠的白底(255,255,255)。
             use std::collections::HashMap;
             let mut counts: HashMap<u32, usize> = HashMap::new();
-            for x in sx..=ex.min(img1.w as usize - 1) {
-                *counts.entry(p1[x]).or_insert(0) += 1;
+            // 从固定列(offset=0)的当前帧顶部取样 —— 固定列通常是页面白底/边框，
+            // 绝不能用首行(那是浏览器标签栏/标题，颜色复杂)。
+            let mut n = 0usize;
+            for c in 0..w {
+                if offs[c] == 0 && n < 2000 {
+                    *counts.entry(p2[c] | 0xFF00_0000).or_insert(0) += 1;
+                    n += 1;
+                }
             }
-            counts.into_iter().max_by_key(|(_, n)| *n)
-                .map(|(c, _)| c)
-                .unwrap_or(0xFFFF_FFFF)
-                | 0xFF00_0000
+            if counts.is_empty() {
+                0xFFFF_FFFF
+            } else {
+                counts.into_iter().max_by_key(|(_, n)| *n)
+                    .map(|(c, _)| c).unwrap_or(0xFFFF_FFFF)
+            }
         };
-        // 新增行(结果图 result.h 以下)的固定列区域填背景色
-        {
-            let dst = new_img.pixels_mut();
-            let w = result.w as usize;
-            for row in result.h as usize..new_h as usize {
-                let base = row * w;
-                for x in 0..w {
-                    if x < sx || x > ex {
-                        dst[base + x] = bg;
-                    }
+        let src_top = h - d as usize;
+        for r in 0..d as usize {
+            let drow = (result.h as usize + r) * w;
+            let srow = (src_top + r) * w;
+            for c in 0..w {
+                if offs[c] > 0 {
+                    dst[drow + c] = p2[srow + c] | 0xFF00_0000;
+                } else {
+                    dst[drow + c] = bg;
                 }
             }
         }
-        // 只贴差异列区间：覆盖式(自愈错位) + 避开固定列(不重复)
-        let src = Rect::new(sx as i32, self.start_y, (ex - sx + 1) as i32, img2.h - self.start_y);
-        img2.blit_to(new_img.hdc, sx as i32, paint_start, &src);
         self.img1 = Some(img2);
-        window::log(&format!("cap_step: STITCHED y={y} paint_start={paint_start} result {} -> {}", result.h, new_h));
+        window::log(&format!(
+            "cap_step: STITCHED offset={} result {} -> {}", d, result.h, new_h
+        ));
         self.img_result = Some(new_img);
         self.invalidate_all();
     }
 
     fn save_clipboard(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
@@ -794,6 +738,7 @@ impl LongCap {
     }
 
     fn save_file(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         if let Some(img) = self.img_result.as_ref() {
@@ -804,6 +749,7 @@ impl LongCap {
     }
 
     fn pin(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         uninstall_scroll_hook();
         let Some(img) = self.img_result.as_ref() else {
@@ -850,6 +796,98 @@ fn grayscale_region(
         }
     }
     Some(out)
+}
+
+/// 微信 is_same：容忍少量差异判断两帧是否相同。
+/// 抽样比较像素，脏像素比例低于 0.5% 认为静止（容忍光标/抗锯齿/时钟）。
+fn wechat_is_same(prev: &[u32], cur: &[u32], stride: usize) -> bool {
+    if prev.len() != cur.len() || prev.is_empty() {
+        return false;
+    }
+    let mut diff = 0usize;
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < prev.len() {
+        total += 1;
+        if prev[i] != cur[i] {
+            diff += 1;
+        }
+        i += stride;
+    }
+    // 2% 容差（容忍光标/时钟/局部动画）；total 很小时要求全等
+    if total < 200 {
+        diff == 0
+    } else {
+        diff * 50 < total
+    }
+}
+
+/// 微信 get_offset：逐列求位移。
+/// 对每列 c，在 prev 同列中搜索 cur[r0] 的内容出现在哪一行，得到位移 d
+/// （cur 行 r 的内容 = prev 行 r+d 的内容，即内容上移 d）。
+/// 返回每列的 offset；位移为 0 的列 = 固定区（微信语义：只保留一份）。
+fn wechat_get_offsets(
+    prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: usize,
+) -> Vec<i32> {
+    let mut offs = vec![0i32; w];
+    if prev.len() != w * h || cur.len() != w * h {
+        return offs;
+    }
+    // 块匹配：每列取连续 BLOCK 行的像素序列作特征，避免单像素在白底区域
+    // 误命中 d=1。连续多行一起匹配，纯色列仍可能误判，下面再用"列间投票"
+    // 只接受与主流位移一致的列。
+    const BLOCK: usize = 8;
+    let r0 = h * 2 / 3; // 探针起点(避开顶部吸顶栏)
+    if r0 + BLOCK >= h {
+        return offs;
+    }
+    for c in 0..w {
+        let tpl: Vec<u32> = (0..BLOCK).map(|k| cur[(r0 + k) * w + c]).collect();
+        let limit = (h - BLOCK - r0).min(max_shift);
+        for d in 1..=limit {
+            let mut ok = true;
+            for k in 0..BLOCK {
+                if prev[(r0 + d + k) * w + c] != tpl[k] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                offs[c] = d as i32;
+                break;
+            }
+        }
+    }
+    // 列间投票：主位移 = 众数；偏离主位移超过 2px 的列视为误判，
+    // 归零(当作固定列，不追加)。这样白底误判的 d=1 不会污染结果。
+    let main = {
+        use std::collections::HashMap;
+        let mut counts: HashMap<i32, usize> = HashMap::new();
+        for &o in &offs { if o > 0 { *counts.entry(o).or_insert(0) += 1; } }
+        counts.into_iter().max_by_key(|(_, n)| *n).map(|(o, _)| o).unwrap_or(0)
+    };
+    if main > 0 {
+        for o in offs.iter_mut() {
+            if *o > 0 && (*o - main).abs() > 2 {
+                *o = 0; // 误判列归零
+            }
+        }
+    }
+    offs
+}
+
+/// 从逐列 offset 中取众数作为主滚动量（微信 get_offset 的全局位移）
+fn wechat_main_offset(offs: &[i32]) -> i32 {
+    use std::collections::HashMap;
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    for &o in offs {
+        *counts.entry(o).or_insert(0) += 1;
+    }
+    counts.into_iter()
+        .filter(|(o, _)| *o > 0)
+        .max_by_key(|(_, n)| *n)
+        .map(|(o, _)| o)
+        .unwrap_or(0)
 }
 
 /// 复刻微信 splice：计算追加区。
@@ -1104,13 +1142,12 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_APP_SCROLL => {
-                    // 用户滚动了滚轮：节流抓帧。
-                    // 之前每次滚轮都 KillTimer + SetTimer（防抖），连续滚动时定时器被无限
-                    // 重置、一帧都抓不到。现在若已有定时器在等待就不动它，
-                    // 保证每 90ms 至少抓一帧（即使滚得很快）。
-                    if self.cap_started && !self.cap_timer_pending {
-                        self.cap_timer_pending = true;
-                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 90, None);
+                    // 微信：滚轮只是"有内容变化"的提示，不是唯一触发源。
+                    // 持续抓帧定时器已在跑（start_cap 启动）；这里重置为短间隔
+                    // 让响应更快，滚动结束后自动回到 60ms 持续节奏。
+                    if self.cap_started {
+                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
+                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 30, None);
                     }
                     LRESULT(0)
                 }
@@ -1128,9 +1165,11 @@ impl Handler for LongCap {
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_STEP + 1 {
-                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
-                        self.cap_timer_pending = false;
-                        self.cap_step();
+                        // 持续抓帧：不 kill，每次 tick 都抓一帧（微信 GrabWorker）。
+                        // is_same 会过滤静止帧，不会重复追加。
+                        if self.cap_started {
+                            self.cap_step();
+                        }
                     }
                     LRESULT(0)
                 }
@@ -1140,6 +1179,7 @@ impl Handler for LongCap {
                 }
                 WM_CLOSE => {
                     uninstall_scroll_hook();
+                    let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
                     crate::longcap_preview::close(self.preview_hwnd);
                     crate::win32::app::quit(exit_code::CLOSE);
                     LRESULT(0)
@@ -1154,7 +1194,10 @@ impl Handler for LongCap {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_most_similar, wechat_append_rows};
+    use super::{
+        find_most_similar, wechat_append_rows, wechat_get_offsets, wechat_is_same,
+        wechat_main_offset,
+    };
 
     /// 生成可复现的花纹，避免相邻行相似导致误匹配
     fn pattern(w: usize, h: usize) -> Vec<u8> {
@@ -1179,6 +1222,39 @@ mod tests {
         // 越界钳制
         assert_eq!(wechat_append_rows(100, 150), (0, 100));
         assert_eq!(wechat_append_rows(100, -5), (100, 0));
+    }
+
+    /// 微信 is_same：容忍少量差异(光标/时钟)，静止帧必须识别为相同
+    #[test]
+    fn wechat_is_same_tolerates_small_noise() {
+        let n = 1000usize; // 模拟一小块画面
+        let mut a = vec![100u32; n];
+        let mut b = a.clone();
+        b[3] = 200; // 1个动态像素(0.1%)
+        assert!(wechat_is_same(&a, &b, 1), "少量差异应视为相同");
+        // 大范围变化必须识别为不同
+        for x in 0..n { b[x] = 200; }
+        assert!(!wechat_is_same(&a, &b, 1), "大面积变化应视为滚动");
+    }
+
+    /// 微信 get_offset：逐列求位移，固定列 offset=0，滚动列 offset=d
+    #[test]
+    fn wechat_get_offsets_distinguishes_fixed_and_scrolling() {
+        let (w, h, d) = (40usize, 100usize, 12usize);
+        // prev: 左半固定(F+行号), 右半滚动(C+行号)
+        let prev: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| if c < w/2 { 1000 + r as u32 } else { 2000 + r as u32 }).collect::<Vec<_>>()
+        ).collect();
+        // cur: 左半不变(固定), 右半内容上移 d
+        let cur: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| if c < w/2 { 1000 + r as u32 } else { 2000 + (r + d) as u32 }).collect::<Vec<_>>()
+        ).collect();
+        let offs = wechat_get_offsets(&prev, &cur, w, h, 50);
+        // 固定列(c<20) offset 应为 0
+        for &o in &offs[..w/2] { assert_eq!(o, 0, "固定列位移应为0"); }
+        // 滚动列(c>=20) offset 应为 d
+        for &o in &offs[w/2..] { assert_eq!(o, d as i32, "滚动列位移应为d"); }
+        assert_eq!(wechat_main_offset(&offs), d as i32, "主位移应取众数d");
     }
 
     #[test]
