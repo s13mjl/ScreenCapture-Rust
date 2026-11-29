@@ -743,10 +743,24 @@ impl LongCap {
         if sx >= ex {
             return;
         }
-        // 背景色：取 img1 顶部左侧固定区的一个像素（通常是页面白底）
+        // 背景色：必须从"内容区"(差异列区间内)取样，绝不能用 img1[0]。
+        // 硬证据：上一版用 img1[0]=选区左上角，Bing 页面那里恰好是浏览器
+        // 灰色边框 RGB(228,228,229)；把它铺满新增行固定列 → 用户看到的
+        // "灰色边框一长串"。内容区背景(差异列顶部)才是白底。
         let bg = {
             let p1 = img1.pixels();
-            p1.get(0).copied().unwrap_or(0xFFFF_FFFF) | 0xFF00_0000
+            // 在差异列区间顶部一行取"众数"颜色 = 页面背景。
+            // 单个采样点可能落在文字/图标上(截图中 x=280 处是灰 229)，
+            // 众数才是可靠的白底(255,255,255)。
+            use std::collections::HashMap;
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for x in sx..=ex.min(img1.w as usize - 1) {
+                *counts.entry(p1[x]).or_insert(0) += 1;
+            }
+            counts.into_iter().max_by_key(|(_, n)| *n)
+                .map(|(c, _)| c)
+                .unwrap_or(0xFFFF_FFFF)
+                | 0xFF00_0000
         };
         // 新增行(结果图 result.h 以下)的固定列区域填背景色
         {
