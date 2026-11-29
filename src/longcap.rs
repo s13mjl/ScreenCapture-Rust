@@ -730,11 +730,40 @@ impl LongCap {
             return;
         }
         let new_h = paint_start + (img2.h - self.start_y);
-        let new_img = Bitmap::new(result.w, new_h);
+        let mut new_img = Bitmap::new(result.w, new_h);
         result.blit_to(new_img.hdc, 0, 0, &Rect::new(0, 0, result.w, result.h));
-        // 整幅宽度覆盖（原版 img3）：这是自愈错位的关键。
-        let src = Rect::new(0, self.start_y, img2.w, img2.h - self.start_y);
-        img2.blit_to(new_img.hdc, 0, paint_start, &src);
+
+        // 硬证据1（截图像素分析）：左侧固定栏图案每 120px 重复一次 —— 正是
+        // 每次滚动量。硬证据2（代码）：原版 drawImage 覆盖整幅宽度 img2.w，
+        // 固定列(start_x 之外)每帧被重贴。start_x/end_x 只用于匹配、没用于粘贴。
+        // 修复：覆盖粘贴只贴差异列区间 [start_x, end_x]；固定列保持首帧那份，
+        // 新增行的固定列区域用页面背景色填充（不能是 Bitmap::new 的黑色）。
+        let sx = self.start_x.max(0) as usize;
+        let ex = (self.end_x.max(0) as usize).min(img2.w as usize - 1);
+        if sx >= ex {
+            return;
+        }
+        // 背景色：取 img1 顶部左侧固定区的一个像素（通常是页面白底）
+        let bg = {
+            let p1 = img1.pixels();
+            p1.get(0).copied().unwrap_or(0xFFFF_FFFF) | 0xFF00_0000
+        };
+        // 新增行(结果图 result.h 以下)的固定列区域填背景色
+        {
+            let dst = new_img.pixels_mut();
+            let w = result.w as usize;
+            for row in result.h as usize..new_h as usize {
+                let base = row * w;
+                for x in 0..w {
+                    if x < sx || x > ex {
+                        dst[base + x] = bg;
+                    }
+                }
+            }
+        }
+        // 只贴差异列区间：覆盖式(自愈错位) + 避开固定列(不重复)
+        let src = Rect::new(sx as i32, self.start_y, (ex - sx + 1) as i32, img2.h - self.start_y);
+        img2.blit_to(new_img.hdc, sx as i32, paint_start, &src);
         self.img1 = Some(img2);
         window::log(&format!("cap_step: STITCHED y={y} paint_start={paint_start} result {} -> {}", result.h, new_h));
         self.img_result = Some(new_img);
