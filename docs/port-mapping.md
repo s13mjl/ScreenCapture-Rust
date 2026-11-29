@@ -199,3 +199,17 @@ E. **微信机制的复刻对照**（见 微信滚动截图实现分析.html）�
    SpliceWorker/splice_pixmap(offset) → wechat_append_rows 只追加 d 行 +
    逐像素 is_same 去重（位移为0的固定元素只保留一份）；
    max_height → 20000 行封顶。
+
+F. **独立预览窗口必须在抓首帧前彻底隐藏**：start_cap 抓 img1 时若预览
+   窗口已显示（或上一轮残留），img1 混入预览、后续帧没有 → 差异检测把
+   "预览出现"误判为滚动，first_y 落到底部 → g1 高度不足 160 → y 恒 0 →
+   长截图只截第一帧。修复：抓首帧前 hide_now(同步) + 清空 img_result
+   （避免 paint 把旧预览显示出来）+ 重置 preview 缓存。
+   另外：y==0 时也必须更新 img1，否则基准帧陈旧，后续滚动匹配不出来。
+
+G. **first_check 只能在成功定位差异区后置 false**：若第一帧恰好无差异
+   （90ms 定时器抓到滚动未发生的瞬间）就提前置 false，start_x/start_y/
+   end_x 永远停在初始值，后续每帧 grayscale_region 失败 → 只截第一帧。
+
+诊断：cap_step 各 return 点加了 window::log，设置环境变量 SC_LOG=<路径>
+运行一次即可拿到日志定位卡在哪一步。

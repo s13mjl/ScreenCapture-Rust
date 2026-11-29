@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, DefWindowProcW, PostMessageW, SetWindowPos,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCCREATE, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, HWND_TOPMOST, ULW_ALPHA,
+    SWP_SHOWWINDOW, SWP_HIDEWINDOW, HWND_TOPMOST, ULW_ALPHA,
 };
 use windows::core::w;
 
@@ -179,6 +179,20 @@ pub fn update(hwnd: HWND, img: Bitmap, x: i32, y: i32, w: i32, h: i32) {
         let _ = SetWindowPos(
             hwnd, Some(HWND_TOPMOST), x, y, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// 同步隐藏预览窗口（跨线程 SetWindowPos 立即生效）。
+/// 抓首帧前调用，确保 img1 里没有预览窗口。
+pub fn hide_now(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd, None, 0, 0, 1, 1,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE | SWP_HIDEWINDOW,
         );
     }
 }

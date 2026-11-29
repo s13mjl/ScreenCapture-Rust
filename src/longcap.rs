@@ -578,8 +578,17 @@ impl LongCap {
     }
 
     fn start_cap(&mut self) {
-        // 先置标志再重绘：选区变成完全穿透，让滚轮落到目标窗口；
-        // 同时保证像素对比时选区内不含遮罩（BitBlt 本来就抓不到分层窗口）。
+        // 先关掉独立预览窗口并重置缓存：抓首帧时画面里绝不能有预览窗口，
+        // 否则 img1 里混入预览、后续帧没有 → 差异检测把预览出现当成滚动，
+        // first_y 落到底部、g1 高度不足 → y 恒 0 → 只截第一帧。
+        crate::longcap_preview::hide_now(self.preview_hwnd);
+        self.preview_last_h = -1;
+        self.preview_placed = false;
+        // 清空上一轮的结果图：否则下面的 paint() 会把旧预览显示出来，
+        // 混进即将抓取的 img1 → 首帧污染 → 长截图失效。
+        self.img_result = None;
+
+        // 先置标志再重绘：选区变成完全穿透，让滚轮落到目标窗口
         self.cap_started = true;
         self.paint();
 
@@ -616,7 +625,9 @@ impl LongCap {
     }
 
     fn cap_step(&mut self) {
+        window::log("cap_step: enter");
         let Some(img1) = self.img1.as_ref() else {
+            window::log("cap_step: no img1 -> return");
             return;
         };
         let Some(img2) =
@@ -625,7 +636,11 @@ impl LongCap {
             return;
         };
         if self.first_check {
-            self.first_check = false;
+            // 注意：不能在失败前就把 first_check 置 false。
+            // 若这一帧恰好没差异(例如 90ms 定时器抓到滚动尚未发生的瞬间)，
+            // 提前置 false 会让 start_x/start_y/end_x 永远停留在初始值，
+            // 后续每帧 grayscale_region 都失败 -> 结果永远只有第一帧。
+            // 只有成功定位差异区后才置 false。
             let mut first_y = -1;
             let mut min_x = i32::MAX;
             let mut max_x = -1;
@@ -649,11 +664,14 @@ impl LongCap {
                 }
             }
             if first_y == -1 || max_x < 0 {
+                window::log(&format!("cap_step: first_check no diff (first_y={first_y}, max_x={max_x}) -> return"));
                 return;
             }
+            window::log(&format!("cap_step: first_check OK start_y={first_y} x=[{min_x},{max_x}]"));
             self.start_y = first_y;
             self.start_x = min_x;
             self.end_x = max_x;
+            self.first_check = false; // 成功定位差异区，后续帧沿用
         }
         let sy = self.start_y.max(0) as u32;
         let sx = self.start_x.max(0) as u32;
@@ -669,8 +687,12 @@ impl LongCap {
             _ => return,
         };
         let y = find_most_similar(&g1, sw as i32, &g2, sw as i32, strip_h as i32);
+        window::log(&format!("cap_step: match y={y} g1={}x{} g2={}x{}", g1.len()/(sw as usize), sw, g2.len()/(sw as usize), sw));
         if y == 0 {
-            // 手动滚动：没有新内容就什么都不做（不提示、不停止，由用户自己决定何时保存）
+            // 没有新内容：不拼接，但必须把 img1 更新为当前帧。
+            // 否则 img1 永远停在旧帧，后续真实滚动时匹配的是陈旧画面，
+            // 可能一直算出 y=0 → 长截图永远只有第一帧。
+            self.img1 = Some(img2);
             return;
         }
         // 复刻微信 SpliceWorker::handle_splice_pimxap(pixmap, offset, splice_id)：
@@ -725,6 +747,7 @@ impl LongCap {
             }
         }
         self.img1 = Some(img2);
+        window::log(&format!("cap_step: STITCHED d={d} result {} -> {}", new_h-d, new_h));
         self.img_result = Some(new_img);
         self.invalidate_all();
     }
