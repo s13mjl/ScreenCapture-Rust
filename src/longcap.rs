@@ -860,11 +860,16 @@ fn wechat_get_offsets(
     let rows = 16usize.min(h - r0);
     let limit = (h - rows - r0).min(max_shift);
     let mut counts = std::collections::HashMap::new();
+    let mut zero_votes = 0usize; // d=0(静止)的列数
     for c in 0..w {
         if is_fixed[c] { continue; }
+        // 关键：d 必须从 0 开始。硬证据：上一版 d 从 1 开始，静止帧
+        // (只有时钟/动画微变)时最佳匹配本应是 d=0，却被强制返回误差
+        // 极大的假 d(如7) → 每 60ms 追加假位移的行 → 结果图相邻行
+        // 100% 相同(用户截图)。d=0 候选让静止帧正确返回"无滚动"。
         let mut best = 0usize;
         let mut best_err = u64::MAX;
-        for d in 1..=limit {
+        for d in 0..=limit {
             let mut err: u64 = 0;
             for k in 0..rows {
                 let a = gray(prev[(r0 + d + k) * w + c]) as i32;
@@ -874,10 +879,26 @@ fn wechat_get_offsets(
             }
             if err < best_err { best_err = err; best = d; }
         }
-        if best > 0 { *counts.entry(best).or_insert(0usize) += 1; }
+        if best == 0 { zero_votes += 1; }
+        else { *counts.entry(best).or_insert(0usize) += 1; }
     }
-    let main = counts.into_iter().max_by_key(|(_, n)| *n).map(|(v, _)| v).unwrap_or(0);
-    if main == 0 { return offs; }
+    // 滚动判定：只要有一个正位移 d 得到"足够多列"支持，就算真实滚动。
+    // 不用"全幅多数d=0"判定 —— 那会误伤局部滚动(动画区宽于滚动列表)。
+    // 硬证据：静止帧的所有非固定列最佳 d 都是 0，counts 为空；
+    // 真实滚动时滚动列会一致投出同一个 d。
+    let main = counts.iter().max_by_key(|(_, n)| **n).map(|(v, _)| *v).unwrap_or(0);
+    let main_votes = if main > 0 { counts.get(&main).copied().unwrap_or(0) } else { 0 };
+    // 至少 3% 的列一致认同才接受（避免个别列噪声）。
+    // 不用更高比例：窄栏滚动(如侧边评论列)的有效变化列可能很少，
+    // 高阈值会误判为静止帧而漏拼接。
+    let need = ((w as u32 * 3 / 100).max(3)) as usize;
+    if main == 0 || main_votes < need {
+        window::log(&format!(
+            "cap_step: no reliable scroll (main={} votes={} need={} zero_votes={})",
+            main, main_votes, need, zero_votes,
+        ));
+        return offs;
+    }
     // 3) 固定列 offset=0；其余列用主位移（绝不因匹配失败抹掉内容）
     for c in 0..w {
         offs[c] = if is_fixed[c] { 0 } else { main as i32 };
@@ -1249,6 +1270,54 @@ mod tests {
         // 大范围变化必须识别为不同
         for x in 0..n { b[x] = 200; }
         assert!(!wechat_is_same(&a, &b, 1), "大面积变化应视为滚动");
+    }
+
+    /// 回归测试：静止帧(仅个别动态像素)必须判定为无滚动。
+    /// 上一版 d 从 1 开始搜，静止帧返回假 d → 反复追加相同行 → 结果图乱掉。
+    #[test]
+    fn static_frame_yields_zero_offset() {
+        let (w, h) = (64usize, 100usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let v = ((r * 37 + c * 91 + r * c * 7) % 200) as u32;
+            0xFF00_0000 | (v << 16) | (v << 8) | v
+        };
+        // prev 与 cur 只有少量像素变化(模拟时钟/动画)。
+        // 关键：变化点必须落在 step_by(4) 的采样行(y=0,4,8...)上，
+        // 否则所有列被判 fixed、根本不走 d 循环，测试就成了假测试。
+        let prev: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        let mut cur = prev.clone();
+        for y in (0..h).step_by(4) {
+            for c in (0..w).step_by(4) {
+                if (y + c) % 16 == 0 {
+                    cur[y * w + c] = 0xFF00_0000 | (250u32 << 16);
+                }
+            }
+        }
+        let offs = wechat_get_offsets(&prev, &cur, w, h, 100);
+        assert!(offs.iter().all(|&o| o == 0),
+            "静止帧应全部 offset=0，实际有非零值: {:?}",
+            offs.iter().filter(|&&o| o != 0).count());
+        assert_eq!(wechat_main_offset(&offs), 0, "静止帧主位移应为0");
+    }
+
+    /// 窄栏滚动(只有右侧20%列滚动)不能被误判为静止帧
+    #[test]
+    fn narrow_column_scroll_is_detected() {
+        let (w, h, d) = (100usize, 100usize, 9usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let v = ((r * 41 + c * 17 + r * c) % 200) as u32;
+            0xFF00_0000 | (v << 16) | (v << 8) | v
+        };
+        let prev: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        // 只有右边 20 列(20%)滚动，其余不动
+        let cur: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| if c >= 80 { tex(r + d, c) } else { tex(r, c) })
+                .collect::<Vec<_>>()).collect();
+        let offs = wechat_get_offsets(&prev, &cur, w, h, 50);
+        assert_eq!(wechat_main_offset(&offs), d as i32,
+            "20%窄栏滚动应被检出，实际主位移={}", wechat_main_offset(&offs));
     }
 
     /// 微信 get_offset：逐列求位移，固定列 offset=0，滚动列 offset=d
