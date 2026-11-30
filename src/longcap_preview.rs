@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{BLENDFUNCTION, AC_SRC_ALPHA, AC_SRC_OVER};
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, DefWindowProcW, PostMessageW, SetWindowPos,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCCREATE, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, SWP_NOACTIVATE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SWP_HIDEWINDOW, HWND_TOPMOST, ULW_ALPHA,
 };
 use windows::core::w;
@@ -88,10 +88,13 @@ impl Preview {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let r = UpdateLayeredWindow(
                 self.hwnd, None, None, Some(&mut size), Some(surface.hdc), Some(&mut src),
                 COLORREF(0), Some(&blend), ULW_ALPHA,
             );
+            if r.is_err() {
+                crate::win32::window::log(&format!("preview UpdateLayeredWindow 失败: {:?}", r.err()));
+            }
         }
     }
 }
@@ -113,6 +116,10 @@ impl Handler for Preview {
                     self.img = Some(*boxed);
                     self.rebuild_surface();
                     self.push();
+                    crate::win32::window::log(&format!(
+                        "preview WM_APP_UPDATE: size={}x{} surface={}",
+                        self.w, self.h, self.surface.is_some()
+                    ));
                     LRESULT(0)
                 }
                 WM_APP_CLOSE => {
@@ -133,7 +140,7 @@ pub fn create() -> Option<HWND> {
         hwnd: HWND::default(), w: 1, h: 1, img: None, surface: None,
     };
     let hwnd = Window::create(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         WS_POPUP,
         RECT { left: 0, top: 0, right: 1, bottom: 1 },
         None,
@@ -175,11 +182,15 @@ pub fn update(hwnd: HWND, img: Bitmap, x: i32, y: i32, w: i32, h: i32) {
         // 用全局句柄存取窗口内的尺寸：直接在消息里带结构体更稳妥，
         // 这里 WM_APP_UPDATE 的 wp 低/高位分别放 w/h。
         let wp = WPARAM(((w as usize) << 16) | (h as usize & 0xFFFF));
-        let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, wp, LPARAM(boxed as isize));
-        let _ = SetWindowPos(
+        let post_ok = PostMessageW(Some(hwnd), WM_APP_UPDATE, wp, LPARAM(boxed as isize)).is_ok();
+        let sp = SetWindowPos(
             hwnd, Some(HWND_TOPMOST), x, y, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        crate::win32::window::log(&format!(
+            "preview update: hwnd={:?} pos=({x},{y}) size={w}x{h} post={} setpos_ok={}",
+            hwnd.0, post_ok, sp.is_ok()
+        ));
     }
 }
 
