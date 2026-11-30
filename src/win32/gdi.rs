@@ -489,6 +489,50 @@ fn premultiply(bmp: &mut Bitmap) {
 // ---------------------------------------------------------------- 缩放
 
 /// 双线性缩放（等价 Qt::SmoothTransformation 的观感）
+/// 只缩放 src 的前 `src_h` 行（用于预分配缓冲区的结果图预览）。
+/// 与 scale_bitmap 的区别：不要求先裁剪原图，避免 O(n) 的整图拷贝。
+pub fn scale_bitmap_region(src: &Bitmap, src_h: i32, nw: i32, nh: i32) -> Bitmap {
+    let nw = nw.max(1);
+    let nh = nh.max(1);
+    let sh = src_h.clamp(1, src.h);
+    let mut dst = Bitmap::new(nw, nh);
+    let sx = src.w as f32 / nw as f32;
+    let sy = sh as f32 / nh as f32;
+    let sp = src.pixels();
+    let sw = src.w;
+    let dp = dst.pixels_mut();
+    for y in 0..nh {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
+        let y0 = (fy.floor() as i32).clamp(0, sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
+            let x0 = (fx.floor() as i32).clamp(0, sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let p00 = sp[(y0 * sw + x0) as usize];
+            let p10 = sp[(y0 * sw + x1) as usize];
+            let p01 = sp[(y1 * sw + x0) as usize];
+            let p11 = sp[(y1 * sw + x1) as usize];
+            let mut out = 0u32;
+            for sh2 in [0, 8, 16, 24] {
+                let c00 = ((p00 >> sh2) & 0xFF) as f32;
+                let c10 = ((p10 >> sh2) & 0xFF) as f32;
+                let c01 = ((p01 >> sh2) & 0xFF) as f32;
+                let c11 = ((p11 >> sh2) & 0xFF) as f32;
+                let c = c00 * (1.0 - wx) * (1.0 - wy)
+                    + c10 * wx * (1.0 - wy)
+                    + c01 * (1.0 - wx) * wy
+                    + c11 * wx * wy;
+                out |= ((c.round() as u32) & 0xFF) << sh2;
+            }
+            dp[(y * nw + x) as usize] = out;
+        }
+    }
+    dst
+}
+
 pub fn scale_bitmap(src: &Bitmap, nw: i32, nh: i32) -> Bitmap {
     let nw = nw.max(1);
     let nh = nh.max(1);

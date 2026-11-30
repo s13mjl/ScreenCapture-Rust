@@ -292,13 +292,14 @@ impl LongCap {
             let preview_changed = (self.result_h - self.preview_last_h).abs() > 80;
             if self.bar.is_some() && !self.preview_hwnd.is_invalid()
                 && (preview_changed || !self.preview_placed) {
-                if let Some(res) = self.result_cropped() {
+                if let Some(res) = self.img_result.as_ref() {
                     let bar = self.bar.as_ref().unwrap();
                     let max_w = bar.w.max(1) as f32;
                     let max_h = ((self.h as f32) * 0.45).max(80.0);
-                    let k = (max_w / res.w.max(1) as f32).min(max_h / res.h.max(1) as f32);
+                    let rh = self.result_h.max(1);
+                    let k = (max_w / res.w.max(1) as f32).min(max_h / rh as f32);
                     let tw = (res.w as f32 * k).round().max(1.0) as i32;
-                    let th = (res.h as f32 * k).round().max(1.0) as i32;
+                    let th = (rh as f32 * k).round().max(1.0) as i32;
 
                     // 优先放工具条正上方，空间不够放下方，再钳制到屏幕内
                     let gap = (3.0 * s) as i32;
@@ -311,7 +312,8 @@ impl LongCap {
                     ty = ty.clamp(0, (self.h - th).max(0));
 
                     // 缩放好缩略图交给独立预览窗口（窗口自己画边框）
-                    let scaled = crate::win32::gdi::scale_bitmap(&res, tw, th);
+                    // 直接按有效高度采样缩放，不 clone 整张长图（性能）
+                    let scaled = crate::win32::gdi::scale_bitmap_region(res, rh, tw, th);
                     crate::longcap_preview::update(
                         self.preview_hwnd, scaled,
                         tx + self.ox, ty + self.oy, tw, th,
@@ -695,7 +697,7 @@ impl LongCap {
 
         // 3) get_offset：整幅模板匹配求位移（微信 get_offset，每帧重算）
         //    持续抓帧(60ms)下相邻帧位移通常 <150px。
-        let d = wechat_get_offset(p1, p2, w, h, 150);
+        let d = wechat_get_offset(p1, p2, w, h, 600);
         if d <= 0 {
             // 静止帧/失配：不拼接，但刷新基准帧，避免基准陈旧导致后续算不出位移。
             window::log("cap_step: no scroll (d=0)");
@@ -894,22 +896,31 @@ fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: u
     };
     let gp = to_gray(prev);
     let gc = to_gray(cur);
-    // 模板条带：画面中部（避开顶部固定栏、底部任务栏），高度 64 足够
-    let band_top = h / 3;
-    let band_h = 64.min(h - band_top);
-    if band_top + band_h >= h {
+    // 采样行从画面顶部开始，间隔自适应(h/40, 最少8)：
+    // 关键洞察：固定标题栏在 prev/cur 同位置完全相同，对每个候选 d 都是
+    // 常数误差，不影响 SSD 最小值位置，所以不必避开顶部。
+    // 从顶部采样才能让 r+d 有足够空间，搜索范围才不会被人为压缩。
+    let row_step = (h / 40).max(8);
+    // 至少保留 8 个采样行，据此确定可用最大位移
+    let max_usable = h.saturating_sub(8 * row_step).saturating_sub(1);
+    let limit = max_shift.min(max_usable).max(1);
+    let mut rows: Vec<usize> = Vec::new();
+    let mut yr = 0usize;
+    while yr + limit < h {
+        rows.push(yr);
+        yr += row_step;
+    }
+    if rows.is_empty() {
         return 0;
     }
-    let step = 3usize; // 横向降采样，控制计算量
-    let limit = max_shift.min(h - band_h - band_top);
-    let mut best_d = 0usize;
-    let mut best_err = u64::MAX;
-    // 允许 d=0：静止帧必须能返回"无滚动"
-    for d in 0..=limit {
+    let band_h = rows.len();
+    let step = 6usize; // 横向降采样
+    let ssd_at = |d: usize| -> u64 {
         let mut err: u64 = 0;
-        for r in 0..band_h {
-            let row_prev = (band_top + d + r) * w;
-            let row_cur = (band_top + r) * w;
+        for i in 0..band_h {
+            let r = rows[i];
+            let row_prev = (r + d) * w;
+            let row_cur = r * w;
             let mut c = 0usize;
             while c < w {
                 let diff = gp[row_prev + c] as i32 - gc[row_cur + c] as i32;
@@ -917,10 +928,14 @@ fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: u
                 c += step;
             }
         }
-        if err < best_err {
-            best_err = err;
-            best_d = d;
-        }
+        err
+    };
+    // 全搜索（含 d=0）：静止帧必须能返回"无滚动"
+    let mut best_d = 0usize;
+    let mut best_err = u64::MAX;
+    for d in 0..=limit {
+        let e = ssd_at(d);
+        if e < best_err { best_err = e; best_d = d; }
     }
     best_d as i32
 }
@@ -956,7 +971,13 @@ fn wechat_fixed_columns(
             y += 4;
         }
         if n > 0 {
-            fixed[c] = err_same <= err_shift;
+            // 必须同时满足两个条件才算"固定列"：
+            // ① 同位置对齐比位移对齐更匹配 (err_same <= err_shift)；
+            // ② 同位置误差的绝对值很小(平均灰度差 < 4) —— 否则
+            //    "渐变背景+少量文字"这类列会因两种误差都小而误判固定，
+            //    导致该列文字被填成背景色丢内容。
+            let abs_ok = err_same < (16 * n as u64);
+            fixed[c] = abs_ok && err_same <= err_shift;
         }
     }
     fixed
@@ -1318,9 +1339,14 @@ mod tests {
     #[test]
     fn static_frame_yields_zero_offset() {
         let (w, h) = (64usize, 100usize);
+        // 强混合哈希：线性/弱哈希会在 r 方向产生周期，让粗搜错过真实位移
         let tex = |r: usize, c: usize| -> u32 {
-            let h = (r.wrapping_mul(2654435761) ^ c.wrapping_mul(40503)) as u32;
-            let v = (h >> 11) & 0xFF;
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            let v = (x >> 16) & 0xFF;
             0xFF00_0000 | (v << 16) | (v << 8) | v
         };
         let prev: Vec<u32> = (0..h).flat_map(|r|
@@ -1341,9 +1367,14 @@ mod tests {
     #[test]
     fn global_offset_is_exact() {
         let (w, h) = (80usize, 200usize);
+        // 强混合哈希：线性/弱哈希会在 r 方向产生周期，让粗搜错过真实位移
         let tex = |r: usize, c: usize| -> u32 {
-            let h = (r.wrapping_mul(2654435761) ^ c.wrapping_mul(40503)) as u32;
-            let v = (h >> 11) & 0xFF;
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            let v = (x >> 16) & 0xFF;
             0xFF00_0000 | (v << 16) | (v << 8) | v
         };
         let prev: Vec<u32> = (0..h).flat_map(|r|
@@ -1356,15 +1387,75 @@ mod tests {
         }
     }
 
+    /// 真实屏幕尺寸(1917x1080)下的大滚动必须被检出（验证搜索范围没被压缩）
+    #[test]
+    fn large_scroll_on_real_size_screen() {
+        let (w, h) = (1917usize, 1080usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            let v = (x >> 16) & 0xFF;
+            0xFF00_0000 | (v << 16) | (v << 8) | v
+        };
+        // 只构造前 2000 行内容，够覆盖 h+d
+        let total = 2000usize;
+        let src: Vec<u32> = (0..total).flat_map(|r|
+            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        let frame = |top: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(w * h);
+            for r in 0..h {
+                let base = (top + r) * w;
+                v.extend_from_slice(&src[base..base + w]);
+            }
+            v
+        };
+        let prev = frame(0);
+        for d in [50usize, 300, 600] {
+            let cur = frame(d);
+            assert_eq!(wechat_get_offset(&prev, &cur, w, h, 600), d as i32,
+                "真实尺寸下滚动 {d} 应被检出");
+        }
+    }
+
+    /// 滚到页面底部(内容不再变化)必须返回 0，不能继续堆内容
+    #[test]
+    fn no_scroll_at_page_bottom() {
+        let (w, h) = (240usize, 300usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            let v = (x >> 16) & 0xFF;
+            0xFF00_0000 | (v << 16) | (v << 8) | v
+        };
+        let f: Vec<u32> = (0..h).flat_map(|r|
+            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        // 两帧完全相同（底部静止），只让一个像素闪烁
+        let mut cur = f.clone();
+        cur[5] = 0xFF00_0000 | (255u32 << 8);
+        assert_eq!(wechat_get_offset(&f, &cur, w, h, 600), 0,
+            "页面底部静止时不应再追加内容");
+    }
+
     /// 固定列判定：左侧不动、右侧滚动 → 左侧判固定，右侧判滚动
     #[test]
     fn fixed_columns_detected() {
         let (w, h, d) = (40usize, 120usize, 10usize);
         // 无周期哈希纹理：普通线性函数会在 r 方向产生短周期(如每10行重复)，
         // 让"位移后误差"和"同位置误差"都变成0，测试失去意义。
+        // 强混合哈希：线性/弱哈希会在 r 方向产生周期，让粗搜错过真实位移
         let tex = |r: usize, c: usize| -> u32 {
-            let h = (r.wrapping_mul(2654435761) ^ c.wrapping_mul(40503)) as u32;
-            let v = (h >> 11) & 0xFF;
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            let v = (x >> 16) & 0xFF;
             0xFF00_0000 | (v << 16) | (v << 8) | v
         };
         let prev: Vec<u32> = (0..h).flat_map(|r|
