@@ -704,32 +704,13 @@ impl LongCap {
             self.img1 = Some(img2);
             return;
         }
-        // 4) 逐列判定固定/滚动（微信"位移为0的区域只保留一份"）
-        let mut fixed = wechat_fixed_columns(p1, p2, w, h, d as usize);
-        let mut fixed_cnt = fixed.iter().filter(|&&f| f).count();
-        // 安全网：固定列占比过高(>60%)说明判据失效(低纹理页面/整幅纯色)。
-        // 此时宁可全部按滚动列处理(可能轻微重复)，也绝不把内容填成背景丢信息。
-        if fixed_cnt * 100 > w * 60 {
-            window::log(&format!(
-                "cap_step: 固定列过多({}/{})，退化为全滚动列", fixed_cnt, w
-            ));
-            for f in fixed.iter_mut() { *f = false; }
-            fixed_cnt = 0;
-        }
-        window::log(&format!(
-            "cap_step: d={} 固定列={} 滚动列={}", d, fixed_cnt, w - fixed_cnt
-        ));
-
-        // 5) splice：按 offset 追加（微信 splice_pixmap(pixmap, offset, splice_id)）
-        //    滚动列从当前帧底部 d 行拷贝；固定列不追加（只保留首帧那份）。
-        //    增量写入预分配缓冲区：不再每帧 Bitmap::new + 整图 blit(O(n))。
+        // 4) 扩容 + 拼接（与端到端测试共用 wechat_splice，保证行为一致）
         const MAX_HEIGHT: i32 = 20000;
         let old_h = self.result_h;
         if old_h + d > MAX_HEIGHT {
             window::log("cap_step: 达到 max_height 上限");
             return;
         }
-        // 容量不足时翻倍扩容（摊还 O(1)）
         if self.img_result.is_none() || old_h + d > self.result_cap {
             let new_cap = ((old_h + d) * 2).max(2048).min(MAX_HEIGHT);
             let rw = self.img_result.as_ref().map(|b| b.w).unwrap_or(img1.w);
@@ -741,35 +722,14 @@ impl LongCap {
             self.result_cap = new_cap;
         }
         let new_h = old_h + d;
-
-        // 背景色 = 整幅(采样)最常见颜色。硬证据：上一版取 p2[c](当前帧第0行)，
-        // 而页面顶部是深色 banner → 固定列被填深色 → 用户截图里的黑色横条。
-        // 整幅众数才是页面背景色（文档页=白，深色页=深色）。
-        let bg = {
-            use std::collections::HashMap;
-            let mut counts: HashMap<u32, usize> = HashMap::new();
-            let mut i = 0usize;
-            let total = p2.len();
-            while i < total {
-                *counts.entry(p2[i] | 0xFF00_0000).or_insert(0) += 1;
-                i += 16; // 采样
-            }
-            counts.into_iter().max_by_key(|(_, n)| *n)
-                .map(|(c, _)| c).unwrap_or(0xFFFF_FFFF)
+        let spliced = {
+            let rw = self.img_result.as_ref().unwrap().w as usize;
+            let dst = self.img_result.as_mut().unwrap().pixels_mut();
+            wechat_splice(p1, p2, w, h, d as usize, dst, rw, old_h as usize)
         };
-        let src_top = h - d as usize;
-        let rw = self.img_result.as_ref().unwrap().w as usize;
-        let dst = self.img_result.as_mut().unwrap().pixels_mut();
-        for r in 0..d as usize {
-            let drow = (old_h as usize + r) * rw;
-            let srow = (src_top + r) * w;
-            for c in 0..w.min(rw) {
-                if fixed[c] {
-                    dst[drow + c] = bg;      // 固定列：只保留首帧那份
-                } else {
-                    dst[drow + c] = p2[srow + c] | 0xFF00_0000;
-                }
-            }
+        if !spliced {
+            window::log("cap_step: splice 失败（容量或参数）");
+            return;
         }
         self.result_h = new_h;
         self.img1 = Some(img2);
@@ -866,12 +826,15 @@ fn wechat_is_same(prev: &[u32], cur: &[u32], stride: usize) -> bool {
         }
         i += stride;
     }
-    // 2% 容差（容忍光标/时钟/局部动画）；total 很小时要求全等
-    if total < 200 {
-        diff == 0
-    } else {
-        diff * 50 < total
-    }
+    // 严格相等：本函数只用于"完全静止"的快速跳过路径。
+    //
+    // 硬证据（真实记事本测试）：白底文档滚动 180px 时，全像素差异率
+    // 只有 0.62% —— 因为绝大部分白底像素在同位置仍然是白色。
+    // 旧的"2% 容差"会把这种真实滚动误判为静止 → 完全不拼接 → 内容全丢。
+    // 所以「是否滚动」必须由 get_offset 的 SSD 判断（它能识别
+    // "位移 d 后比同位置更匹配"），绝不能靠像素差异率。
+    let _ = total;
+    diff == 0
 }
 
 /// 微信 get_offset：整幅模板匹配求相邻帧的垂直位移。
@@ -879,7 +842,7 @@ fn wechat_is_same(prev: &[u32], cur: &[u32], stride: usize) -> bool {
 /// (纯色/文字列相邻行相似) → 主位移偏小 → 内容错位、重复行。
 /// 微信 get_offset 是整幅匹配：用一个横向条带在上一帧中滑动，
 /// 取 SSD 最小的位移。整幅含大量纹理，重复图案的干扰被平均掉。
-fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: usize) -> i32 {
+pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: usize) -> i32 {
     if w == 0 || h < 16 || prev.len() != w * h || cur.len() != w * h {
         return 0;
     }
@@ -896,23 +859,45 @@ fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shift: u
     };
     let gp = to_gray(prev);
     let gc = to_gray(cur);
-    // 采样行从画面顶部开始，间隔自适应(h/40, 最少8)：
-    // 关键洞察：固定标题栏在 prev/cur 同位置完全相同，对每个候选 d 都是
-    // 常数误差，不影响 SSD 最小值位置，所以不必避开顶部。
-    // 从顶部采样才能让 r+d 有足够空间，搜索范围才不会被人为压缩。
-    let row_step = (h / 40).max(8);
-    // 至少保留 8 个采样行，据此确定可用最大位移
-    let max_usable = h.saturating_sub(8 * row_step).saturating_sub(1);
-    let limit = max_shift.min(max_usable).max(1);
-    let mut rows: Vec<usize> = Vec::new();
-    let mut yr = 0usize;
-    while yr + limit < h {
-        rows.push(yr);
-        yr += row_step;
+    // 采样行选择：按"帧间变化量"挑最活跃的行，自动避开固定区。
+    // 硬证据（端到端测试）：固定从顶部密集取行时，若顶部是吸顶栏(不变)，
+    // 9 个采样行里 7 个是常数、纹理不足 → 位移算成 1~5px（真实 37~480）
+    // → 追加量严重不足 → 结果图内容大量丢失+错位。
+    // 选"变化最大的行"能把采样点落在真正滚动的内容上。
+    let mut row_diff = vec![0u32; h];
+    {
+        let mut r = 0usize;
+        while r < h {
+            let base = r * w;
+            let mut diff = 0u32;
+            let mut c = 0usize;
+            while c < w {
+                if gp[base + c] != gc[base + c] {
+                    diff += 1;
+                }
+                c += 8;
+            }
+            row_diff[r] = diff;
+            r += 1;
+        }
     }
-    if rows.is_empty() {
-        return 0;
+    // 候选行限制在画面上部 2/3，保证位移搜索有足够的重叠空间
+    let max_row_allowed = (h * 2 / 3).max(1);
+    let mut cand: Vec<(u32, usize)> = (0..max_row_allowed)
+        .map(|r| (row_diff[r], r))
+        .filter(|&(d, _)| d > 0) // 完全不变的行(固定区)不参与
+        .collect();
+    if cand.is_empty() {
+        return 0; // 整幅几乎没有变化
     }
+    cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let pick = cand.len().min(24);
+    let mut rows: Vec<usize> = cand[..pick].iter().map(|&(_, r)| r).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let last_row = rows[rows.len() - 1];
+    // 限制：采样行 + d 不得越界
+    let limit = max_shift.min(h.saturating_sub(last_row).saturating_sub(1)).max(1);
     let band_h = rows.len();
     let step = 6usize; // 横向降采样
     let ssd_at = |d: usize| -> u64 {
@@ -985,6 +970,92 @@ fn wechat_fixed_columns(
 
 /// 返回 (源起始行, 追加行数)。追加区就是 cur 的底部 d 行 —— 真正新滚入的内容。
 /// 微信语义：只追加 offset 行，不覆盖旧内容；位移为0的固定区由调用方去重。
+/// 按已求出的位移 d 执行拼接写入（微信 splice_pixmap 的核心）。
+/// 返回 true 表示写入成功。调用方负责保证 result 容量足够。
+pub fn wechat_splice(
+    prev: &[u32],
+    cur: &[u32],
+    w: usize,
+    h: usize,
+    d: usize,
+    result: &mut [u32],
+    rw: usize,
+    old_h: usize,
+) -> bool {
+    if d == 0 || d > h || w == 0 || rw == 0 || cur.len() != w * h || prev.len() != w * h {
+        return false;
+    }
+    let cap = result.len() / rw;
+    if old_h + d > cap {
+        return false;
+    }
+    // 逐列判定固定/滚动 + 安全网
+    let mut fixed = wechat_fixed_columns(prev, cur, w, h, d);
+    let fixed_cnt = fixed.iter().filter(|&&f| f).count();
+    if fixed_cnt * 100 > w * 60 {
+        for f in fixed.iter_mut() {
+            *f = false;
+        }
+    }
+    // 背景色 = 整幅众数
+    let bg = {
+        use std::collections::HashMap;
+        let mut counts: HashMap<u32, usize> = HashMap::new();
+        let mut i = 0usize;
+        while i < cur.len() {
+            *counts.entry(cur[i] | 0xFF00_0000).or_insert(0) += 1;
+            i += 16;
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(c, _)| c)
+            .unwrap_or(0xFFFF_FFFF)
+    };
+    let src_top = h - d;
+    for r in 0..d {
+        let drow = (old_h + r) * rw;
+        let srow = (src_top + r) * w;
+        for c in 0..w.min(rw) {
+            result[drow + c] = if fixed[c] { bg } else { cur[srow + c] | 0xFF00_0000 };
+        }
+    }
+    true
+}
+
+/// 一次完整拼接（微信 SpliceWorker 的等价实现，纯函数便于端到端测试）。
+///
+/// prev/cur：相邻两帧（ARGB，宽 w 高 h）
+/// result：结果缓冲（宽 rw，高度容量自 result.len()/rw 推算），old_h：当前有效高度
+/// 返回本次追加的行数（0 表示无滚动/未拼接）
+pub fn stitch_frame(
+    prev: &[u32],
+    cur: &[u32],
+    w: usize,
+    h: usize,
+    result: &mut [u32],
+    rw: usize,
+    old_h: usize,
+    max_shift: usize,
+) -> usize {
+    if w == 0 || h == 0 || rw == 0 || prev.len() != w * h || cur.len() != w * h {
+        return 0;
+    }
+    if wechat_is_same(prev, cur, 4) {
+        return 0;
+    }
+    let d_i = wechat_get_offset(prev, cur, w, h, max_shift);
+    if d_i <= 0 {
+        return 0;
+    }
+    let d = d_i as usize;
+    if wechat_splice(prev, cur, w, h, d, result, rw, old_h) {
+        d
+    } else {
+        0
+    }
+}
+
 fn wechat_append_rows(cur_h: i32, offset: i32) -> (i32, i32) {
     let d = offset.max(0).min(cur_h);
     (cur_h - d, d)
@@ -1321,25 +1392,22 @@ mod tests {
         assert_eq!(wechat_append_rows(100, -5), (100, 0));
     }
 
-    /// 微信 is_same：容忍少量差异(光标/时钟)，静止帧必须识别为相同
+    /// is_same 只用于"完全静止"快速路径：任何差异都必须返回 false。
+    /// 硬证据：白底文档滚动时像素差异率仅 0.6%，若用容差判断会误判静止。
     #[test]
-    fn wechat_is_same_tolerates_small_noise() {
-        let n = 1000usize; // 模拟一小块画面
-        let mut a = vec![100u32; n];
+    fn wechat_is_same_requires_exact_match() {
+        let n = 1000usize;
+        let a = vec![100u32; n];
+        assert!(wechat_is_same(&a, &a, 1), "完全相同的帧才返回 true");
         let mut b = a.clone();
-        b[3] = 200; // 1个动态像素(0.1%)
-        assert!(wechat_is_same(&a, &b, 1), "少量差异应视为相同");
-        // 大范围变化必须识别为不同
-        for x in 0..n { b[x] = 200; }
-        assert!(!wechat_is_same(&a, &b, 1), "大面积变化应视为滚动");
+        b[3] = 200; // 只差 1 个像素
+        assert!(!wechat_is_same(&a, &b, 1), "有任何差异都不能判为静止");
     }
 
-    /// 静止帧(仅个别动态像素)必须返回 d=0。
-    /// 上一版 d 从1开始搜，静止帧返回假位移 → 反复追加相同行 → 结果图乱掉。
+    /// 静止帧(仅个别动态像素)必须返回 d=0，不能凭空追加。
     #[test]
     fn static_frame_yields_zero_offset() {
         let (w, h) = (64usize, 100usize);
-        // 强混合哈希：线性/弱哈希会在 r 方向产生周期，让粗搜错过真实位移
         let tex = |r: usize, c: usize| -> u32 {
             let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
                 ^ (c as u32).wrapping_mul(0x85EB_CA77);
@@ -1349,8 +1417,9 @@ mod tests {
             let v = (x >> 16) & 0xFF;
             0xFF00_0000 | (v << 16) | (v << 8) | v
         };
-        let prev: Vec<u32> = (0..h).flat_map(|r|
-            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        let prev: Vec<u32> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| tex(r, c)).collect::<Vec<_>>())
+            .collect();
         let mut cur = prev.clone();
         for y in (0..h).step_by(4) {
             for c in (0..w).step_by(4) {
@@ -1359,15 +1428,17 @@ mod tests {
                 }
             }
         }
-        assert_eq!(wechat_get_offset(&prev, &cur, w, h, 100), 0,
-            "静止帧必须判定为无滚动");
+        assert_eq!(
+            wechat_get_offset(&prev, &cur, w, h, 100),
+            0,
+            "静止帧必须判定为无滚动"
+        );
     }
 
-    /// 整幅模板匹配：真实滚动 d 必须被精确检出（覆盖小/中/大位移）
+    /// 整幅模板匹配：小/中/大位移都必须精确检出
     #[test]
     fn global_offset_is_exact() {
         let (w, h) = (80usize, 200usize);
-        // 强混合哈希：线性/弱哈希会在 r 方向产生周期，让粗搜错过真实位移
         let tex = |r: usize, c: usize| -> u32 {
             let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
                 ^ (c as u32).wrapping_mul(0x85EB_CA77);
@@ -1377,14 +1448,65 @@ mod tests {
             let v = (x >> 16) & 0xFF;
             0xFF00_0000 | (v << 16) | (v << 8) | v
         };
-        let prev: Vec<u32> = (0..h).flat_map(|r|
-            (0..w).map(|c| tex(r, c)).collect::<Vec<_>>()).collect();
+        let prev: Vec<u32> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| tex(r, c)).collect::<Vec<_>>())
+            .collect();
         for d in [1usize, 3, 12, 60] {
-            let cur: Vec<u32> = (0..h).flat_map(|r|
-                (0..w).map(|c| tex(r + d, c)).collect::<Vec<_>>()).collect();
-            assert_eq!(wechat_get_offset(&prev, &cur, w, h, 150), d as i32,
-                "滚动 {d} 应被精确检出");
+            let cur: Vec<u32> = (0..h)
+                .flat_map(|r| (0..w).map(move |c| tex(r + d, c)).collect::<Vec<_>>())
+                .collect();
+            assert_eq!(
+                wechat_get_offset(&prev, &cur, w, h, 150),
+                d as i32,
+                "滚动 {d} 应被精确检出"
+            );
         }
+    }
+
+    /// 回归测试：低像素差异率的文档页滚动必须检出位移。
+    /// 硬证据（真实记事本）：白底文档滚动 180px 时全像素差异率仅 0.62%，
+    /// 旧 is_same 的"2% 容差"会把整帧误判为静止 → 完全不拼接（内容全丢）。
+    /// 本测试构造一个差异率 ~1% 的稀疏内容页，验证位移仍能精确检出。
+    #[test]
+    fn low_diff_document_scroll_is_detected() {
+        let (w, h, d) = (400usize, 600usize, 180usize);
+        // 白底；只有一小块区域有随机纹理（模拟文档里的一小段文字/图片）
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | ((x >> 16) & 0xFF) * 0x0001_0101
+        };
+        // 纹理区放在中下部(行 300..320)，滚动 180px 后仍在画面内(移到 120..140)，
+        // 才能被匹配到。放顶部会在滚动后直接移出画面、无从匹配。
+        let page = |r: usize, c: usize| -> u32 {
+            if (300..320).contains(&r) && (150..210).contains(&c) {
+                tex(r, c)
+            } else {
+                0xFFFF_FFFF
+            }
+        };
+        let frame = |top: usize| -> Vec<u32> {
+            (0..h)
+                .flat_map(|r| (0..w).map(move |c| page(top + r, c)).collect::<Vec<_>>())
+                .collect()
+        };
+        let prev = frame(0);
+        let cur = frame(d);
+        let diff = prev.iter().zip(cur.iter()).filter(|(a, b)| a != b).count();
+        let ratio = diff as f64 * 100.0 / prev.len() as f64;
+        // 该场景差异率必须显著低于旧容差阈值(2%)
+        assert!(ratio < 2.0, "构造场景差异率应 <2%（实际 {ratio:.2}%）");
+        // 关键：旧 is_same 会判"静止"，新 is_same 必须判"有变化"
+        assert!(!wechat_is_same(&prev, &cur, 4), "有滚动时 is_same 必须为 false");
+        // 且位移必须精确检出
+        assert_eq!(
+            wechat_get_offset(&prev, &cur, w, h, 600),
+            d as i32,
+            "低差异率({ratio:.2}%)文档滚动 {d}px 必须被检出"
+        );
     }
 
     /// 真实屏幕尺寸(1917x1080)下的大滚动必须被检出（验证搜索范围没被压缩）

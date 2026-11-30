@@ -115,6 +115,15 @@ pub fn run() -> i32 {
         crate::selftest::run(&dir);
         return 0;
     }
+    // 长截图端到端测试
+    if let Ok(dir) = std::env::var("SC_LONGCAP_TEST") {
+        crate::selftest::longcap_e2e(&dir);
+        return 0;
+    }
+    if let Ok(dir) = std::env::var("SC_LONGCAP_LIVE") {
+        crate::selftest::longcap_live(&dir);
+        return 0;
+    }
 
     let params = parse_args();
     if !params.is_empty() {
