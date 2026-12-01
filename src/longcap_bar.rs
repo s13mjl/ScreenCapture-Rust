@@ -35,6 +35,8 @@ const WM_APP_CLOSE: u32 = 0x8000 + 0x59;
 pub const WM_APP_BAR_CLICK: u32 = 0x8000 + 0x5A;
 /// 鼠标移动转发（用于悬停高亮）
 pub const WM_APP_BAR_HOVER: u32 = 0x8000 + 0x5B;
+/// 右键转发（退出长截图）
+pub const WM_APP_BAR_RBTN: u32 = 0x8000 + 0x5E;
 
 struct BarWin {
     hwnd: HWND,
@@ -146,6 +148,18 @@ impl Handler for BarWin {
                 // 按下只消费不转发：只在 UP 转发一次，避免同一次点击执行两次
                 // （pin() 不退出进程，转发两次会生成两个钉图窗口）。
                 windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN => LRESULT(0),
+                windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN => {
+                    // 右键退出长截图：主窗口收不到（事件被本窗口接走），必须转发
+                    if !self.owner.is_invalid() {
+                        let _ = PostMessageW(
+                            Some(self.owner),
+                            WM_APP_BAR_RBTN,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    LRESULT(0)
+                }
                 windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP => {
                     let lx = (lp.0 & 0xFFFF) as i16 as i32;
                     let ly = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;

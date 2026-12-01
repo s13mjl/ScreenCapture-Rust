@@ -30,6 +30,8 @@ const WM_APP_SCROLL: u32 = 0x8000 + 0x42;
 const WM_APP_SET_PREVIEW: u32 = 0x8000 + 0x57;
 /// 把独立工具条窗口句柄写回 LongCap 对象
 const WM_APP_SET_BAR: u32 = 0x8000 + 0x58;
+/// 键盘钩子捕获到 ESC
+const WM_APP_ESC: u32 = 0x8000 + 0x5D;
 
 static mut MOUSE_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
 static mut HOOK_OWNER: HWND = HWND(std::ptr::null_mut());
@@ -51,6 +53,52 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
         }
     }
     CallNextHookEx(Some(MOUSE_HOOK), code, wp, lp)
+}
+
+static mut KB_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
+
+/// 低级键盘钩子：只监听 ESC，不拦截。
+/// 长截图窗口是 WS_EX_NOACTIVATE（为了不抢焦点、让滚轮落到目标窗口），
+/// 因此永远收不到 WM_KEYDOWN —— 之前 WM_KEYDOWN 里的 ESC 分支是死代码。
+/// 用全局键盘钩子才能真正响应 ESC。
+unsafe extern "system" fn kb_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp.0 == WM_KEYDOWN as usize && lp.0 != 0 {
+        let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if kb.vkCode == VK_ESCAPE.0 as u32 {
+            let owner = HOOK_OWNER;
+            if !owner.0.is_null() {
+                let _ = PostMessageW(Some(owner), WM_APP_ESC, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(Some(KB_HOOK), code, wp, lp)
+}
+
+fn install_keyboard_hook() {
+    unsafe {
+        if !KB_HOOK.0.is_null() {
+            return;
+        }
+        if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), None, 0) {
+            KB_HOOK = h;
+        }
+    }
+}
+
+fn uninstall_keyboard_hook() {
+    unsafe {
+        if !KB_HOOK.0.is_null() {
+            let _ = UnhookWindowsHookEx(KB_HOOK);
+            KB_HOOK = HHOOK(std::ptr::null_mut());
+        }
+    }
+}
+
+/// 一次性卸掉全部钩子。所有退出/保存路径统一调用它，
+/// 避免漏卸键盘钩子导致进程退出后仍全局监听 ESC。
+fn uninstall_all_hooks() {
+    uninstall_scroll_hook();
+    uninstall_keyboard_hook();
 }
 
 fn install_scroll_hook(hwnd: HWND, area: RECT) {
@@ -216,6 +264,21 @@ pub fn create() -> Option<HWND> {
 }
 
 impl LongCap {
+    /// 中止长截图并退出（右键 / ESC / 关闭按钮共用）。
+    /// 统一在这里停定时器、关两个独立窗口、卸全部钩子，
+    /// 避免各路径遗漏导致窗口变孤儿或钩子残留。
+    fn abort(&mut self, code: i32) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
+        }
+        crate::longcap_preview::close(self.preview_hwnd);
+        self.preview_hwnd = HWND::default();
+        crate::longcap_bar::close(self.bar_hwnd);
+        self.bar_hwnd = HWND::default();
+        uninstall_all_hooks();
+        crate::win32::app::quit(code);
+    }
+
     /// 处理工具条点击（坐标为窗口局部坐标，即主遮罩窗口坐标系）。
     /// 返回 true 表示命中某个按钮并已处理。
     /// 主窗口自己的 WM_LBUTTONDOWN 与独立工具条窗口转发的点击都走这里，
@@ -233,10 +296,7 @@ impl LongCap {
             "clipboard" => self.save_clipboard(),
             "save" => self.save_file(),
             "pin" => self.pin(),
-            "close" => {
-                uninstall_scroll_hook();
-                crate::win32::app::quit(exit_code::CLOSE)
-            }
+            "close" => self.abort(exit_code::CLOSE),
             _ => {}
         }
         true
@@ -775,6 +835,7 @@ impl LongCap {
             bottom: self.area_y + self.area_h,
         };
         install_scroll_hook(self.hwnd, hook_area);
+        install_keyboard_hook();
         // 微信 GrabWorker：持续抓帧（60ms），滚轮事件只是加速提示，不是唯一触发源。
         // 这样拖动滚动条/键盘/触控板/惯性滚动都能抓到，快滚也不会因节流丢帧。
         self.cap_timer_pending = true;
@@ -790,7 +851,7 @@ impl LongCap {
             let _ = KillTimer(Some(self.hwnd), TIMER_STEP);
             let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
         }
-        uninstall_scroll_hook();
+        uninstall_all_hooks();
         self.invalidate_all();
     }
 
@@ -898,7 +959,7 @@ impl LongCap {
         self.preview_hwnd = HWND::default();
         crate::longcap_bar::close(self.bar_hwnd);
         self.bar_hwnd = HWND::default();
-        uninstall_scroll_hook();
+        uninstall_all_hooks();
         crate::win32::app::quit(exit_code::CLIPBOARD);
     }
 
@@ -908,7 +969,13 @@ impl LongCap {
         let Some(img) = self.result_cropped() else {
             return;
         };
-        if !util::save_to_file(&img) {
+        // 保存对话框是模态的，期间必须暂停 ESC 键盘钩子：
+        // 否则用户在对话框里按 ESC 取消时，钩子会把这次 ESC 当成"退出长截图"
+        // 发给主窗口，导致整个截图流程被意外终止。
+        uninstall_keyboard_hook();
+        let saved = util::save_to_file(&img);
+        install_keyboard_hook();
+        if !saved {
             // 取消/失败：保持抓取进行中，用户可以继续滚动或再次保存
             window::log("save_file: 用户取消保存，保持抓取状态");
             return;
@@ -918,7 +985,7 @@ impl LongCap {
         self.preview_hwnd = HWND::default();
         crate::longcap_bar::close(self.bar_hwnd);
         self.bar_hwnd = HWND::default();
-        uninstall_scroll_hook();
+        uninstall_all_hooks();
         crate::win32::app::quit(exit_code::SAVE_FILE);
     }
 
@@ -932,7 +999,7 @@ impl LongCap {
         self.preview_hwnd = HWND::default();
         crate::longcap_bar::close(self.bar_hwnd);
         self.bar_hwnd = HWND::default();
-        uninstall_scroll_hook();
+        uninstall_all_hooks();
         let pm = window::primary_monitor();
         let iw = img.w;
         let ih = img.h;
@@ -1451,19 +1518,17 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
-                    uninstall_scroll_hook();
-                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    self.abort(exit_code::RIGHT_CLICK);
+                    LRESULT(0)
+                }
+                crate::longcap_bar::WM_APP_BAR_RBTN => {
+                    // 工具条窗口转发的右键：主窗口收不到（事件被工具条接走）
+                    self.abort(exit_code::RIGHT_CLICK);
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
                     if wp.0 as u16 == VK_ESCAPE.0 {
-                        // 退出前完整清理：停抓帧、关预览、卸钩子，
-                        // 否则预览窗口会成为孤儿窗口留在屏幕上。
-                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
-                        crate::longcap_preview::close(self.preview_hwnd);
-                        self.preview_hwnd = HWND::default();
-                        uninstall_scroll_hook();
-                        crate::win32::app::quit(exit_code::ESC);
+                        self.abort(exit_code::ESC);
                     }
                     LRESULT(0)
                 }
@@ -1540,6 +1605,11 @@ impl Handler for LongCap {
                     }
                     LRESULT(0)
                 }
+                WM_APP_ESC => {
+                    // 全局键盘钩子捕获的 ESC（长截图窗口无焦点，收不到 WM_KEYDOWN）
+                    self.abort(exit_code::ESC);
+                    LRESULT(0)
+                }
                 WM_APP_SET_PREVIEW => {
                     self.preview_hwnd = HWND(lp.0 as *mut core::ffi::c_void);
                     // 句柄是异步送达的：之前 paint() 可能因 hwnd 无效跳过预览。
@@ -1607,7 +1677,7 @@ impl Handler for LongCap {
                     LRESULT(0)
                 }
                 WM_CLOSE => {
-                    uninstall_scroll_hook();
+                    uninstall_all_hooks();
                     let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
                     crate::longcap_preview::close(self.preview_hwnd);
                     self.preview_hwnd = HWND::default();
