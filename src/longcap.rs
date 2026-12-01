@@ -111,7 +111,6 @@ pub struct LongCap {
     area_w: i32,
     area_h: i32,
     target_hwnd: HWND,
-    first_check: bool,
     start_y: i32,
     start_x: i32,
     end_x: i32,
@@ -162,7 +161,6 @@ pub fn create() -> Option<HWND> {
         area_w: 0,
         area_h: 0,
         target_hwnd: HWND::default(),
-        first_check: true,
         start_y: -1,
         start_x: 999999,
         end_x: -1,
@@ -271,7 +269,11 @@ impl LongCap {
             if !m.is_empty() {
                 let pen = Pen::new(0xFF16_76FF, 1.5 * s);
                 g.draw_rect_i(&pen, &m);
-                // 尺寸文字
+                // 尺寸文字：仅在长截图开始前显示。
+                // 选区贴屏幕顶部时它会回退画到选区内(m.x+2, m.y+2)，
+                // 若抓帧期间仍绘制，每帧都会被 BitBlt 抓走 → 结果图左上角
+                // 出现一个黑底白字的尺寸标签。
+                if !self.cap_started {
                 let text = format!(
                     "X:{} Y:{} R:{} B:{} W:{} H:{}",
                     m.x, m.y, m.right(), m.bottom(), m.w, m.h
@@ -287,6 +289,7 @@ impl LongCap {
                 let p2 = Pen::new(0xFFFF_FFFF, 1.0 * s);
                 g.draw_rect_i(&p2, &r);
                 g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
+                } // if !cap_started
             }
 
             // 结果缩略图：复刻微信 SpliceWorker::update_preview —— 画在独立窗口，
@@ -598,10 +601,14 @@ impl LongCap {
     fn init_area(&mut self) {
         let tl = self.mask.top_left();
         let br = self.mask.bottom_right();
-        self.area_x = tl.x + self.ox + 2;
-        self.area_y = tl.y + self.oy + 2;
-        self.area_w = (br.x - tl.x - 2).max(1);
-        self.area_h = (br.y - tl.y - 2).max(1);
+        // 必须"四边都内缩"以避开选区边框线（1.5*scale 像素，由 paint 画在边界上）。
+        // 旧实现 area_x=+2 但 area_w=w-2，算下来右边界正好压在选区右边缘线上，
+        // 右下两条边框会被 BitBlt 截进结果图（边缘出现一条蓝线）。
+        let inset = (2.0 * scale()).round().max(2.0) as i32;
+        self.area_x = tl.x + self.ox + inset;
+        self.area_y = tl.y + self.oy + inset;
+        self.area_w = (br.x - tl.x - 2 * inset).max(1);
+        self.area_h = (br.y - tl.y - 2 * inset).max(1);
     }
 
     fn start_cap(&mut self) {
@@ -642,7 +649,6 @@ impl LongCap {
 
         // 手动滚动模式：不抢焦点、不自动发滚轮，只安装全局钩子监听用户滚轮。
         // 焦点留给目标窗口，用户滚哪里就滚哪个窗口。
-        self.first_check = true;
         let hook_area = RECT {
             left: self.area_x,
             top: self.area_y,
@@ -749,7 +755,13 @@ impl LongCap {
         window::log(&format!(
             "cap_step: STITCHED offset={} result {} -> {}", d, old_h, new_h
         ));
-        self.invalidate_all();
+        // 重绘节流：主窗口内容(遮罩/边框/工具条)在抓取阶段是静态的，
+        // 每帧 invalidate_all 会让 paint 重新清空 8MB surface 并重绘整个遮罩，
+        // 纯属浪费（每秒 16 次 ≈ 130MB/s 无谓写入，还会加剧 UI 卡顿）。
+        // 只有预览需要更新，且预览自身有 80px 高度节流，这里保持同一节奏。
+        if (self.result_h - self.preview_last_h).abs() > 80 || !self.preview_placed {
+            self.invalidate_all();
+        }
     }
 
     fn save_clipboard(&mut self) {
@@ -872,14 +884,27 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     if w == 0 || h < 16 || prev.len() != w * h || cur.len() != w * h {
         return 0;
     }
-    // 预计算灰度，避免热循环里反复做乘法（性能：每 60ms 一次，必须够快）
+    // 横向采样步长：灰度化、行差异统计、SSD 全部只用这些列，
+    // 三者必须一致（否则 row_diff 统计的列和匹配用的列不同会误判）。
+    const STEP: usize = 8;
+
+    // 预计算灰度。只填采样列（每 STEP 列一个），计算量降到 1/8：
+    // 原来遍历全部 w*h（1917x1080 ≈ 2M）但 ssd_at 只访问采样列，白算 8 倍。
     let to_gray = |src: &[u32]| -> Vec<u8> {
         let mut g = vec![0u8; w * h];
-        for (i, &p) in src.iter().enumerate() {
-            let r = (p >> 16) & 0xFF;
-            let gg = (p >> 8) & 0xFF;
-            let b = p & 0xFF;
-            g[i] = ((r * 299 + gg * 587 + b * 114) / 1000) as u8;
+        let mut r = 0usize;
+        while r < h {
+            let base = r * w;
+            let mut c = 0usize;
+            while c < w {
+                let p = src[base + c];
+                let rr = (p >> 16) & 0xFF;
+                let gg = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
+                g[base + c] = ((rr * 299 + gg * 587 + b * 114) / 1000) as u8;
+                c += STEP;
+            }
+            r += 1;
         }
         g
     };
@@ -901,7 +926,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
                 if gp[base + c] != gc[base + c] {
                     diff += 1;
                 }
-                c += 8;
+                c += STEP;
             }
             row_diff[r] = diff;
             r += 1;
@@ -929,7 +954,6 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 限制：采样行 + d 不得越界
     let limit = max_shift.min(h.saturating_sub(last_row).saturating_sub(1)).max(1);
     let band_h = rows.len();
-    let step = 8usize; // 横向降采样（配合 16 行，样本 ~1280 已足够）
     let ssd_at = |d: usize| -> u64 {
         let mut err: u64 = 0;
         for i in 0..band_h {
@@ -940,7 +964,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             while c < w {
                 let diff = gp[row_prev + c] as i32 - gc[row_cur + c] as i32;
                 err += (diff * diff) as u64;
-                c += step;
+                c += STEP;
             }
         }
         err
@@ -966,7 +990,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // ===== 可信度检查（微信 show_broken_toast 的等价物）=====
     // 以下三种情况都说明"最佳位移不可信"，必须返回 0（本帧不拼接），
     // 否则会按错误位移追加内容，造成错位/内容丢失且无法自愈。
-    let cols = w.div_ceil(step).max(1);
+    let cols = w.div_ceil(STEP).max(1);
     let samples = (band_h * cols).max(1) as f64;
 
     // ① 匹配质量：平均每样本灰度差的 RMS。真实滚动时同一内容对齐，

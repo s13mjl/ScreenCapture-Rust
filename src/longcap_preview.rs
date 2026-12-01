@@ -44,7 +44,11 @@ impl Preview {
         let Some(img) = self.img.as_ref() else {
             return;
         };
-        let mut surface = Bitmap::new(self.w, self.h);
+        // 复用同尺寸的旧表面，避免每次更新都重新分配位图
+        let mut surface = match self.surface.take() {
+            Some(s) if s.w == self.w && s.h == self.h => s,
+            _ => Bitmap::new(self.w, self.h),
+        };
         surface.fill(0);
         // 缩略图铺满整个窗口
         {
