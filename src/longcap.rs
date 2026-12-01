@@ -1163,46 +1163,85 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     };
     let gp = to_gray(prev);
     let gc = to_gray(cur);
-    // 采样行选择：按"帧间变化量"挑最活跃的行，自动避开固定区。
-    // 硬证据（端到端测试）：固定从顶部密集取行时，若顶部是吸顶栏(不变)，
-    // 9 个采样行里 7 个是常数、纹理不足 → 位移算成 1~5px（真实 37~480）
-    // → 追加量严重不足 → 结果图内容大量丢失+错位。
-    // 选"变化最大的行"能把采样点落在真正滚动的内容上。
+    // ===== 采样行选择（两次审查修正的版本）=====
+    // 硬证据 1：早期从顶部密集取行，遇吸顶栏(不变)时 9 个采样行 7 个是常数，
+    //          纹理不足 → 位移算成 1~5px（真实 37~480）。
+    // 硬证据 2：改成"按帧间差异大小选行"仍会翻车 —— 当一块内容滚出画面后，
+    //          该行在 cur 里变成纯背景，SSD 会匹配到"背景对背景"的假零误差，
+    //          best_d 落在完全错误的位置，只追加一小段。
+    // 正确判据：选 **cur 里纹理最丰富** 的行（相邻灰度差之和最大），
+    //          这样 SSD 才有判别力；再用 row_diff>0 排除固定区。
     let mut row_diff = vec![0u32; h];
+    let mut row_tex = vec![0u32; h];
     {
         let mut r = 0usize;
         while r < h {
             let base = r * w;
             let mut diff = 0u32;
+            let mut tex = 0u32;
             let mut c = 0usize;
             while c < w {
                 if gp[base + c] != gc[base + c] {
                     diff += 1;
                 }
+                // cur 的纹理强度：相邻采样列灰度差
+                if c >= STEP {
+                    tex += (gc[base + c] as i32 - gc[base + c - STEP] as i32).unsigned_abs();
+                }
                 c += STEP;
             }
             row_diff[r] = diff;
+            row_tex[r] = tex;
             r += 1;
         }
     }
-    // 候选行限制在画面上部 1/2：limit = h - last_row - 1，
-    // 取 h/2 能保证搜索范围至少 h/2（1080 屏 => >=540px），
-    // 不会因采样行偏下把可检出位移压缩到几十像素。
-    let max_row_allowed = (h / 2).max(1);
-    let mut cand: Vec<(u32, usize)> = (0..max_row_allowed)
-        .map(|r| (row_diff[r], r))
-        .filter(|&(d, _)| d > 0) // 完全不变的行(固定区)不参与
-        .collect();
-    if cand.is_empty() {
-        return 0; // 整幅几乎没有变化
+    let build_cand = |max_r: usize| -> Vec<(u32, usize)> {
+        (0..max_r)
+            .map(|r| (row_tex[r], r))
+            .filter(|&(_, r)| row_diff[r] > 0 && row_tex[r] > 0)
+            .collect()
+    };
+    // 分级选行：**位置优先保证搜索范围，其次才是纹理质量**。
+    // 采样行的最大行号决定 limit = h - last_row - 1；若盲目选纹理最强的行，
+    // 它可能落在画面中部，把可检出位移压到 100~200px，快滚直接检不出。
+    // 所以按"能覆盖的最大位移"从大到小分三级试探，够 8 行就采用：
+    //   ① r <= h - max_shift - 1  （可检出满 max_shift）
+    //   ② r <= h/2                （可检出约 h/2）
+    //   ③ 全屏                    （只在上半屏全是固定区时才会走到）
+    let pick_rows = |cand: &[(u32, usize)]| -> Vec<usize> {
+        let pick = cand.len().min(16);
+        let mut r: Vec<usize> = cand[..pick].iter().map(|&(_, x)| x).collect();
+        r.sort_unstable();
+        r.dedup();
+        r
+    };
+    let mut rows: Vec<usize> = Vec::new();
+    let mut tried: Vec<usize> = Vec::new();
+    for &max_r in &[
+        h.saturating_sub(max_shift).saturating_sub(1).max(1),
+        (h / 2).max(1),
+        h,
+    ] {
+        if tried.contains(&max_r) {
+            continue;
+        }
+        tried.push(max_r);
+        let mut cand = build_cand(max_r);
+        if cand.len() >= 8 {
+            cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            rows = pick_rows(&cand);
+            break;
+        }
     }
-    cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    // 16 行 × 每行 ~240 采样点 = 约 3840 样本，足够区分 500+ 个候选位移；
-    // 相比 24 行/step6 成本降到 1/2.8，减少静止时的 CPU 开销。
-    let pick = cand.len().min(16);
-    let mut rows: Vec<usize> = cand[..pick].iter().map(|&(_, r)| r).collect();
-    rows.sort_unstable();
-    rows.dedup();
+    if rows.is_empty() {
+        // 候选少于 8 行（页面可用纹理极少）：只要有就凑合用
+        let mut cand = build_cand(h);
+        if cand.is_empty() {
+            return 0;
+        }
+        cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows = pick_rows(&cand);
+    }
     let last_row = rows[rows.len() - 1];
     // 限制：采样行 + d 不得越界
     let limit = max_shift.min(h.saturating_sub(last_row).saturating_sub(1)).max(1);
@@ -1302,8 +1341,12 @@ fn wechat_fixed_columns(
             // ② 同位置误差的绝对值很小(平均灰度差 < 4) —— 否则
             //    "渐变背景+少量文字"这类列会因两种误差都小而误判固定，
             //    导致该列文字被填成背景色丢内容。
+            // 要求"同位置误差显著小于位移后误差"（至少小一半），而不只是"不更大"。
+            // 硬证据（审查）：滚动列里若有视频/GIF/闪烁光标，位移后的误差会被
+            // 动态像素抬高；用 err_same <= err_shift 会把这种列误判为固定列，
+            // 于是整列新内容被填成背景色（内容丢失）。
             let abs_ok = err_same < (16 * n as u64);
-            fixed[c] = abs_ok && err_same <= err_shift;
+            fixed[c] = abs_ok && err_same.saturating_mul(2) < err_shift;
         }
     }
     fixed
@@ -1795,6 +1838,76 @@ mod tests {
         let mut b = a.clone();
         b[3] = 200; // 只差 1 个像素
         assert!(!wechat_is_same(&a, &b, 1), "有任何差异都不能判为静止");
+    }
+
+    /// 回归测试：内容已滚出画面时不能算出"假位移"。
+    /// 硬证据（审查）：采样行若按"帧间差异大"挑选，会因为 prev 有纹理、
+    /// cur 已是背景而被选中；SSD 随即在"背景对背景"处得到零误差，
+    /// 返回一个毫无意义的 d，只追加一小段内容。
+    /// 修复后按"cur 的纹理强度"选行，此场景无候选 -> 拒帧。
+    #[test]
+    fn content_leaving_viewport_does_not_produce_fake_offset() {
+        let (w, h) = (40usize, 120usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        // 全白页面，只有 0..30 行 + 左侧 20 列有内容（一小块）
+        let page = |r: usize, c: usize| -> u32 {
+            if r < 30 && c < 20 { tex(r, c) } else { 0xFFFF_FFFF }
+        };
+        let frame = |top: usize| -> Vec<u32> {
+            (0..h)
+                .flat_map(|r| (0..w).map(move |c| page(top + r, c)).collect::<Vec<_>>())
+                .collect()
+        };
+        let prev = frame(0);
+        // 滚动 150：那块内容早已移出画面，cur 全是背景
+        let cur = frame(150);
+        assert_eq!(
+            wechat_get_offset(&prev, &cur, w, h, 600),
+            0,
+            "内容已移出画面时必须拒帧，不能返回假位移"
+        );
+    }
+
+    /// 上半屏是超高固定区（吸顶栏/大广告）时，不能因为"上半屏无候选"就完全瘫痪：
+    /// 允许退化到全屏选行；即使可检出范围很小，也只能返回 0 或正确值，不能返回错值。
+    #[test]
+    fn tall_sticky_header_never_returns_wrong_offset() {
+        let (w, h) = (40usize, 200usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        // 上半 140 行固定（每帧相同），下半 60 行滚动
+        let sticky = 140usize;
+        let d = 5usize; // 小幅度，确保在可检出范围内
+        let frame = |top: usize| -> Vec<u32> {
+            (0..h)
+                .map(|r| {
+                    (0..w)
+                        .map(|c| if r < sticky { tex(9999, c) } else { tex(top + r, c) })
+                        .collect::<Vec<_>>()
+                })
+                .flat_map(|v| v)
+                .collect()
+        };
+        let prev = frame(0);
+        let cur = frame(d);
+        let got = wechat_get_offset(&prev, &cur, w, h, 600);
+        assert!(
+            got == 0 || got == d as i32,
+            "只允许返回 0（拒帧）或正确位移 {d}，实际 {got}"
+        );
     }
 
     /// 核心拼接端到端：追加的每一行必须与原始页面逐像素一致。

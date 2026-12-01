@@ -190,6 +190,12 @@ pub fn update(hwnd: HWND, img: Bitmap, x: i32, y: i32, w: i32, h: i32) {
         // 这里 WM_APP_UPDATE 的 wp 低/高位分别放 w/h。
         let wp = WPARAM(((w as usize) << 16) | (h as usize & 0xFFFF));
         let post_ok = PostMessageW(Some(hwnd), WM_APP_UPDATE, wp, LPARAM(boxed as isize)).is_ok();
+        if !post_ok {
+            // 投递失败（窗口已销毁/句柄陈旧）必须回收，否则每次泄漏一个位图。
+            // 工具条窗口那边已有同样处理，这里补齐保持一致。
+            drop(Box::from_raw(boxed));
+            return;
+        }
         let sp = SetWindowPos(
             hwnd, Some(HWND_TOPMOST), x, y, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
