@@ -28,6 +28,8 @@ const TIMER_TOP: usize = 9;
 const WM_APP_SCROLL: u32 = 0x8000 + 0x42;
 /// 把独立预览窗口句柄写回 LongCap 对象
 const WM_APP_SET_PREVIEW: u32 = 0x8000 + 0x57;
+/// 把独立工具条窗口句柄写回 LongCap 对象
+const WM_APP_SET_BAR: u32 = 0x8000 + 0x58;
 
 static mut MOUSE_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
 static mut HOOK_OWNER: HWND = HWND(std::ptr::null_mut());
@@ -119,6 +121,9 @@ pub struct LongCap {
     cap_timer_pending: bool,
     /// 独立预览窗口句柄（复刻微信 update_preview：预览不在主遮罩窗口上）
     preview_hwnd: HWND,
+    /// 独立工具条窗口句柄（复刻微信：工具栏独立且排除抓屏，
+    /// 解决"选区占满屏幕时工具条被截进结果图"）
+    bar_hwnd: HWND,
     /// 上次推给预览窗口的结果图高度，避免每次 paint 都缩放整张长图
     preview_last_h: i32,
     /// 预览窗口是否已经定位过（工具条位置确定后定位一次）
@@ -171,6 +176,7 @@ pub fn create() -> Option<HWND> {
         cap_started: false,
         cap_timer_pending: false,
         preview_hwnd: HWND::default(),
+        bar_hwnd: HWND::default(),
         preview_last_h: -1,
         preview_placed: false,
         notice: String::new(),
@@ -195,9 +201,12 @@ pub fn create() -> Option<HWND> {
     // 复刻微信 SpliceWorker::update_preview：预览用独立窗口，
     // 该窗口设 WDA_EXCLUDEFROMCAPTURE（排除自身 HWND），不会进结果图
     let preview_hwnd = crate::longcap_preview::create().unwrap_or_default();
+    // 工具条同样独立成窗（复刻微信），避免选区占满屏幕时被截进结果图
+    let bar_hwnd = crate::longcap_bar::create(hwnd).unwrap_or_default();
     // Window::create 把 handler 存在窗口UserData，这里用消息异步把句柄写回主窗口对象
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_APP_SET_PREVIEW, WPARAM(0), LPARAM(preview_hwnd.0 as isize));
+        let _ = PostMessageW(Some(hwnd), WM_APP_SET_BAR, WPARAM(0), LPARAM(bar_hwnd.0 as isize));
     }
     window::log(&format!("longcap 窗口创建 hwnd={:?} {}x{} preview={:?}", hwnd.0, w, h, preview_hwnd.0));
     unsafe {
@@ -207,6 +216,32 @@ pub fn create() -> Option<HWND> {
 }
 
 impl LongCap {
+    /// 处理工具条点击（坐标为窗口局部坐标，即主遮罩窗口坐标系）。
+    /// 返回 true 表示命中某个按钮并已处理。
+    /// 主窗口自己的 WM_LBUTTONDOWN 与独立工具条窗口转发的点击都走这里，
+    /// 保证两条路径行为完全一致。
+    fn on_bar_click(&mut self, x: i32, y: i32) -> bool {
+        let Some(bar) = self.bar.as_ref() else {
+            return false;
+        };
+        let idx = bar.item_at(x, y, Point::new(0, 0));
+        if idx < 0 {
+            return false;
+        }
+        let name = bar.items[idx as usize].name;
+        match name {
+            "clipboard" => self.save_clipboard(),
+            "save" => self.save_file(),
+            "pin" => self.pin(),
+            "close" => {
+                uninstall_scroll_hook();
+                crate::win32::app::quit(exit_code::CLOSE)
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// 显示一条状态提示（对应微信 show_broken_toast / 已达最大长度）。
     /// 绝对要点：提示只画在**选区之外**的遮罩区。若画进选区内，
     /// 抓屏会把它带进下一帧 → 匹配持续失败 → 死循环。
@@ -386,9 +421,6 @@ impl LongCap {
                 );
             }
 
-            if let Some(bar) = self.bar.as_ref() {
-                bar.paint(&g, Point::new(0, 0));
-            }
 
             // 状态提示：候选位置依次尝试"屏幕顶部中央""屏幕底部中央"，
             // 只有当矩形与选区完全不相交时才绘制（否则会被抓进结果图）。
@@ -419,6 +451,32 @@ impl LongCap {
                         }
                     }
                 }
+            }
+        }
+
+        // 工具条：画到独立窗口（复刻微信的独立工具栏）。
+        // 主遮罩窗口不画它，因为它可能落在选区内（选区占满屏幕时必然如此），
+        // 画在主表面就会被 BitBlt 抓进结果图。
+        if !self.bar_hwnd.is_invalid() {
+            if let Some(bar) = self.bar.as_ref() {
+                let bmp = Bitmap::new(bar.w.max(1), bar.h.max(1));
+                {
+                    let g2 = Graphics::from_bitmap(&bmp);
+                    g2.set_source_copy(false);
+                    // 关键：MainBar::paint 内部用 (bar.x, bar.y) 作绘制原点，
+                    // 而这里的目标是 bar.w x bar.h 的小位图，必须传负偏移把它
+                    // 平移回 (0,0)。传 (0,0) 会让整块内容画到位图外面 → 位图
+                    // 全透明 → 工具条看不见、也收不到鼠标。
+                    bar.paint(&g2, Point::new(-bar.x, -bar.y));
+                }
+                crate::longcap_bar::update(
+                    self.bar_hwnd,
+                    bmp,
+                    bar.x + self.ox,
+                    bar.y + self.oy,
+                    bar.w,
+                    bar.h,
+                );
             }
         }
 
@@ -838,6 +896,8 @@ impl LongCap {
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         self.preview_hwnd = HWND::default();
+        crate::longcap_bar::close(self.bar_hwnd);
+        self.bar_hwnd = HWND::default();
         uninstall_scroll_hook();
         crate::win32::app::quit(exit_code::CLIPBOARD);
     }
@@ -856,6 +916,8 @@ impl LongCap {
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         self.preview_hwnd = HWND::default();
+        crate::longcap_bar::close(self.bar_hwnd);
+        self.bar_hwnd = HWND::default();
         uninstall_scroll_hook();
         crate::win32::app::quit(exit_code::SAVE_FILE);
     }
@@ -868,6 +930,8 @@ impl LongCap {
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
         crate::longcap_preview::close(self.preview_hwnd);
         self.preview_hwnd = HWND::default();
+        crate::longcap_bar::close(self.bar_hwnd);
+        self.bar_hwnd = HWND::default();
         uninstall_scroll_hook();
         let pm = window::primary_monitor();
         let iw = img.w;
@@ -1354,27 +1418,8 @@ impl Handler for LongCap {
                 WM_LBUTTONDOWN => {
                     let x = (lp.0 & 0xFFFF) as i16 as i32;
                     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                    if self.bar.is_some() {
-                        if let Some(idx) = self
-                            .bar
-                            .as_ref()
-                            .map(|b| b.item_at(x, y, Point::new(0, 0)))
-                        {
-                            if idx >= 0 {
-                                let name = self.bar.as_ref().unwrap().items[idx as usize].name;
-                                match name {
-                                    "clipboard" => self.save_clipboard(),
-                                    "save" => self.save_file(),
-                                    "pin" => self.pin(),
-                                    "close" => {
-                                        uninstall_scroll_hook();
-                                        crate::win32::app::quit(exit_code::CLOSE)
-                                    }
-                                    _ => {}
-                                }
-                                return LRESULT(0);
-                            }
-                        }
+                    if self.on_bar_click(x, y) {
+                        return LRESULT(0);
                     }
                     if self.state < ST_CAPLONG {
                         self.dragging = true;
@@ -1456,6 +1501,45 @@ impl Handler for LongCap {
                     window::log("longcap 首次 paint 完成");
                     LRESULT(0)
                 }
+                WM_APP_SET_BAR => {
+                    self.bar_hwnd = HWND(lp.0 as *mut core::ffi::c_void);
+                    // 句柄异步送达，收到后重画一次把工具条推上去
+                    self.paint();
+                    LRESULT(0)
+                }
+                crate::longcap_bar::WM_APP_BAR_CLICK => {
+                    // 独立工具条窗口转发的点击：局部坐标 -> 主窗口坐标
+                    let lx = wp.0 as i32;
+                    let ly = lp.0 as i32;
+                    let offset = self.bar.as_ref().map(|b| (b.x, b.y)).unwrap_or((0, 0));
+                    self.on_bar_click(lx + offset.0, ly + offset.1);
+                    LRESULT(0)
+                }
+                crate::longcap_bar::WM_APP_BAR_HOVER => {
+                    // 独立工具条窗口转发的移动：更新悬停高亮。
+                    // 鼠标在工具条上时主遮罩窗口收不到 WM_MOUSEMOVE，必须靠这里。
+                    let lx = wp.0 as i32;
+                    let ly = lp.0 as i32;
+                    let offset = self.bar.as_ref().map(|b| (b.x, b.y)).unwrap_or((0, 0));
+                    let gx = lx + offset.0;
+                    let gy = ly + offset.1;
+                    let idx = match self.bar.as_ref() {
+                        Some(b) => b.item_at(gx, gy, Point::new(0, 0)),
+                        None => -1,
+                    };
+                    let mut changed = false;
+                    if let Some(b) = self.bar.as_mut() {
+                        if b.hover != idx {
+                            b.hover = idx;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        // 悬停变化要立刻重画（把新位图推给工具条窗口）
+                        self.invalidate_all();
+                    }
+                    LRESULT(0)
+                }
                 WM_APP_SET_PREVIEW => {
                     self.preview_hwnd = HWND(lp.0 as *mut core::ffi::c_void);
                     // 句柄是异步送达的：之前 paint() 可能因 hwnd 无效跳过预览。
@@ -1495,6 +1579,7 @@ impl Handler for LongCap {
                                 }
                             }
                         }
+                        crate::longcap_bar::bring_to_front(self.bar_hwnd);
                         if !self.preview_hwnd.is_invalid() {
                             let _ = SetWindowPos(
                                 self.preview_hwnd,
@@ -1526,6 +1611,8 @@ impl Handler for LongCap {
                     let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
                     crate::longcap_preview::close(self.preview_hwnd);
                     self.preview_hwnd = HWND::default();
+                    crate::longcap_bar::close(self.bar_hwnd);
+                    self.bar_hwnd = HWND::default();
                     crate::win32::app::quit(exit_code::CLOSE);
                     LRESULT(0)
                 }

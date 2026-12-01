@@ -8,6 +8,7 @@ mod cli;
 mod geom;
 mod lang;
 mod longcap;
+mod longcap_bar;
 mod longcap_preview;
 mod overlay;
 mod pin;
