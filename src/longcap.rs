@@ -160,7 +160,6 @@ pub struct LongCap {
     area_y: i32,
     area_w: i32,
     area_h: i32,
-    target_hwnd: HWND,
     start_y: i32,
     start_x: i32,
     end_x: i32,
@@ -217,7 +216,6 @@ pub fn create() -> Option<HWND> {
         area_y: 0,
         area_w: 0,
         area_h: 0,
-        target_hwnd: HWND::default(),
         start_y: -1,
         start_x: 999999,
         end_x: -1,
@@ -306,6 +304,12 @@ impl LongCap {
     /// 绝对要点：提示只画在**选区之外**的遮罩区。若画进选区内，
     /// 抓屏会把它带进下一帧 → 匹配持续失败 → 死循环。
     fn set_notice(&mut self, text: &str) {
+        self.set_notice_for(text, 2200);
+    }
+
+    /// 同 set_notice，但可指定显示时长（毫秒）。
+    /// 一次性事件（如已达长度上限，此后抓帧已停止、不会再触发）需要更久的提示。
+    fn set_notice_for(&mut self, text: &str, ms: u64) {
         let now = std::time::Instant::now();
         // 同一提示在有效期内只续期、不重复触发重绘（避免每帧都重绘导致闪烁）。
         // 注意不能按"剩余寿命"节流：旧实现用 until-now>800 判断，
@@ -314,13 +318,13 @@ impl LongCap {
         if self.notice == text {
             if let Some(until) = self.notice_until {
                 if until > now {
-                    self.notice_until = Some(now + std::time::Duration::from_millis(2200));
+                    self.notice_until = Some(now + std::time::Duration::from_millis(ms));
                     return;
                 }
             }
         }
         self.notice = text.to_string();
-        self.notice_until = Some(now + std::time::Duration::from_millis(2200));
+        self.notice_until = Some(now + std::time::Duration::from_millis(ms));
         self.invalidate_all();
     }
 
@@ -947,7 +951,7 @@ impl LongCap {
                     let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
                 }
                 window::log("cap_step: 达到 max_height 上限，停止抓帧");
-                self.set_notice(t(crate::app::lang(), "capMaxLen"));
+                self.set_notice_for(t(crate::app::lang(), "capMaxLen"), 8000);
             }
             return;
         }
@@ -1791,6 +1795,56 @@ mod tests {
         let mut b = a.clone();
         b[3] = 200; // 只差 1 个像素
         assert!(!wechat_is_same(&a, &b, 1), "有任何差异都不能判为静止");
+    }
+
+    /// 核心拼接端到端：追加的每一行必须与原始页面逐像素一致。
+    /// 覆盖 stitch_frame 全链路（is_same -> get_offset -> splice）。
+    /// 之前只有 selftest 的手动场景，没有单元测试钉住"内容对不对"。
+    #[test]
+    fn stitch_appends_exact_rows() {
+        use super::stitch_frame;
+        let (w, h) = (24usize, 60usize);
+        let d = 17usize;
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        let total = h + d + 8;
+        let page: Vec<u32> = (0..total)
+            .flat_map(|r| (0..w).map(move |c| tex(r, c)).collect::<Vec<_>>())
+            .collect();
+        let frame = |top: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(w * h);
+            for r in 0..h {
+                let base = (top + r) * w;
+                v.extend_from_slice(&page[base..base + w]);
+            }
+            v
+        };
+        let prev = frame(0);
+        let cur = frame(d);
+
+        let cap = h + d + 8;
+        let mut result = vec![0u32; w * cap];
+        result[..w * h].copy_from_slice(&prev);
+
+        let added = stitch_frame(&prev, &cur, w, h, &mut result, w, h, 600);
+        assert_eq!(added, d, "应精确追加 {d} 行");
+
+        // 关键：整幅结果（首帧 + 追加区）必须与原始页面逐像素一致
+        for r in 0..(h + added) {
+            for c in 0..w {
+                assert_eq!(
+                    result[r * w + c],
+                    page[r * w + c],
+                    "第 {r} 行第 {c} 列内容错位"
+                );
+            }
+        }
     }
 
     /// 静止帧(仅个别动态像素)必须返回 d=0，不能凭空追加。
