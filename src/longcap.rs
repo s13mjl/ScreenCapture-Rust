@@ -101,6 +101,8 @@ pub struct LongCap {
     result_cap: i32,
     /// 当前有效高度（行）
     result_h: i32,
+    /// 是否已达到 max_height（达到后停止抓帧）
+    cap_reached_max: bool,
     img1: Option<Bitmap>,
     area_x: i32,
     area_y: i32,
@@ -151,6 +153,7 @@ pub fn create() -> Option<HWND> {
         img_result: None,
         result_cap: 0,
         result_h: 0,
+        cap_reached_max: false,
         img1: None,
         area_x: 0,
         area_y: 0,
@@ -611,6 +614,7 @@ impl LongCap {
         self.img_result = None;
         self.result_h = 0;
         self.result_cap = 0;
+        self.cap_reached_max = false;
 
         // 先置标志再重绘：选区变成完全穿透，让滚轮落到目标窗口
         self.cap_started = true;
@@ -708,7 +712,14 @@ impl LongCap {
         const MAX_HEIGHT: i32 = 20000;
         let old_h = self.result_h;
         if old_h + d > MAX_HEIGHT {
-            window::log("cap_step: 达到 max_height 上限");
+            // 微信"已达最大长度，无法继续截图"：停止抓帧，避免每 60ms 空转
+            if !self.cap_reached_max {
+                self.cap_reached_max = true;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
+                }
+                window::log("cap_step: 达到 max_height 上限，停止抓帧");
+            }
             return;
         }
         if self.img_result.is_none() || old_h + d > self.result_cap {
@@ -740,33 +751,46 @@ impl LongCap {
     }
 
     fn save_clipboard(&mut self) {
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
-        crate::longcap_preview::close(self.preview_hwnd);
-        uninstall_scroll_hook();
-        if let Some(img) = self.result_cropped() {
-            util::img_to_clipboard(&img);
-            crate::win32::app::quit(exit_code::CLIPBOARD);
-        }
-    }
-
-    fn save_file(&mut self) {
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
-        crate::longcap_preview::close(self.preview_hwnd);
-        uninstall_scroll_hook();
-        if let Some(img) = self.result_cropped() {
-            if util::save_to_file(&img) {
-                crate::win32::app::quit(exit_code::SAVE_FILE);
-            }
-        }
-    }
-
-    fn pin(&mut self) {
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
-        crate::longcap_preview::close(self.preview_hwnd);
-        uninstall_scroll_hook();
+        // 先确认有内容再清理资源：否则无内容时会停掉抓帧+关掉预览，
+        // 界面永久卡住（既不能继续滚动也无法保存）。
         let Some(img) = self.result_cropped() else {
             return;
         };
+        util::img_to_clipboard(&img);
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
+        crate::longcap_preview::close(self.preview_hwnd);
+        self.preview_hwnd = HWND::default();
+        uninstall_scroll_hook();
+        crate::win32::app::quit(exit_code::CLIPBOARD);
+    }
+
+    fn save_file(&mut self) {
+        // 同上：用户在选择对话框点"取消"时必须保持可继续抓取的状态，
+        // 不能提前停掉定时器/关闭预览。
+        let Some(img) = self.result_cropped() else {
+            return;
+        };
+        if !util::save_to_file(&img) {
+            // 取消/失败：保持抓取进行中，用户可以继续滚动或再次保存
+            window::log("save_file: 用户取消保存，保持抓取状态");
+            return;
+        }
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
+        crate::longcap_preview::close(self.preview_hwnd);
+        self.preview_hwnd = HWND::default();
+        uninstall_scroll_hook();
+        crate::win32::app::quit(exit_code::SAVE_FILE);
+    }
+
+    fn pin(&mut self) {
+        // 先确认有内容在，再清理资源；否则无内容时会停抓帧、关预览却什么都不做
+        let Some(img) = self.result_cropped() else {
+            return;
+        };
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
+        crate::longcap_preview::close(self.preview_hwnd);
+        self.preview_hwnd = HWND::default();
+        uninstall_scroll_hook();
         let pm = window::primary_monitor();
         let iw = img.w;
         let ih = img.h;
@@ -881,8 +905,10 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             r += 1;
         }
     }
-    // 候选行限制在画面上部 2/3，保证位移搜索有足够的重叠空间
-    let max_row_allowed = (h * 2 / 3).max(1);
+    // 候选行限制在画面上部 1/2：limit = h - last_row - 1，
+    // 取 h/2 能保证搜索范围至少 h/2（1080 屏 => >=540px），
+    // 不会因采样行偏下把可检出位移压缩到几十像素。
+    let max_row_allowed = (h / 2).max(1);
     let mut cand: Vec<(u32, usize)> = (0..max_row_allowed)
         .map(|r| (row_diff[r], r))
         .filter(|&(d, _)| d > 0) // 完全不变的行(固定区)不参与
@@ -891,7 +917,9 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
         return 0; // 整幅几乎没有变化
     }
     cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let pick = cand.len().min(24);
+    // 16 行 × 每行 ~240 采样点 = 约 3840 样本，足够区分 500+ 个候选位移；
+    // 相比 24 行/step6 成本降到 1/2.8，减少静止时的 CPU 开销。
+    let pick = cand.len().min(16);
     let mut rows: Vec<usize> = cand[..pick].iter().map(|&(_, r)| r).collect();
     rows.sort_unstable();
     rows.dedup();
@@ -899,7 +927,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 限制：采样行 + d 不得越界
     let limit = max_shift.min(h.saturating_sub(last_row).saturating_sub(1)).max(1);
     let band_h = rows.len();
-    let step = 6usize; // 横向降采样
+    let step = 8usize; // 横向降采样（配合 16 行，样本 ~1280 已足够）
     let ssd_at = |d: usize| -> u64 {
         let mut err: u64 = 0;
         for i in 0..band_h {
@@ -918,9 +946,42 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 全搜索（含 d=0）：静止帧必须能返回"无滚动"
     let mut best_d = 0usize;
     let mut best_err = u64::MAX;
+    let mut err0: u64 = u64::MAX; // d=0（"没滚动"假设）的误差
     for d in 0..=limit {
         let e = ssd_at(d);
-        if e < best_err { best_err = e; best_d = d; }
+        if d == 0 {
+            err0 = e;
+        }
+        if e < best_err {
+            best_err = e;
+            best_d = d;
+        }
+    }
+    if best_d == 0 {
+        return 0; // 同位置最匹配 = 没有滚动
+    }
+
+    // ===== 可信度检查（微信 show_broken_toast 的等价物）=====
+    // 以下三种情况都说明"最佳位移不可信"，必须返回 0（本帧不拼接），
+    // 否则会按错误位移追加内容，造成错位/内容丢失且无法自愈。
+    let cols = w.div_ceil(step).max(1);
+    let samples = (band_h * cols).max(1) as f64;
+
+    // ① 匹配质量：平均每样本灰度差的 RMS。真实滚动时同一内容对齐，
+    //    RMS 接近 0；页面剧烈变化(弹窗/切标签/视频)时任何 d 都很差。
+    let rms = ((best_err as f64) / samples).sqrt();
+    if rms > 12.0 {
+        return 0;
+    }
+    // ② 边界风险：最佳位移贴在搜索上界且匹配不完美 → 真实滚动可能更大，
+    //    此时采用边界值会少追加内容（内容丢失）。
+    if best_d + 2 >= limit && rms > 4.0 {
+        return 0;
+    }
+    // ③ 改善不足：最佳位移相对"完全不动"的误差改善不到一半 → 是噪声
+    //    (光标闪烁/局部动画)，不是真实滚动，追加只会产生重复内容。
+    if err0 != u64::MAX && best_err.saturating_mul(2) > err0 {
+        return 0;
     }
     best_d as i32
 }
@@ -1261,6 +1322,11 @@ impl Handler for LongCap {
                 }
                 WM_KEYDOWN => {
                     if wp.0 as u16 == VK_ESCAPE.0 {
+                        // 退出前完整清理：停抓帧、关预览、卸钩子，
+                        // 否则预览窗口会成为孤儿窗口留在屏幕上。
+                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
+                        crate::longcap_preview::close(self.preview_hwnd);
+                        self.preview_hwnd = HWND::default();
                         uninstall_scroll_hook();
                         crate::win32::app::quit(exit_code::ESC);
                     }
@@ -1311,12 +1377,9 @@ impl Handler for LongCap {
                 }
                 WM_APP_SCROLL => {
                     // 微信：滚轮只是"有内容变化"的提示，不是唯一触发源。
-                    // 持续抓帧定时器已在跑（start_cap 启动）；这里重置为短间隔
-                    // 让响应更快，滚动结束后自动回到 60ms 持续节奏。
-                    if self.cap_started {
-                        let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
-                        let _ = SetTimer(Some(hwnd), TIMER_STEP + 1, 30, None);
-                    }
+                    // 持续抓帧定时器(start_cap 启动, 60ms)一直在跑，这里不做任何事：
+                    // 旧实现把它重置成 30ms 且永不恢复，滚动结束后仍每 30ms 跑一次
+                    // 600 万次 SSD，把 UI 线程占满导致界面卡顿。
                     LRESULT(0)
                 }
                 WM_TIMER => {
@@ -1330,6 +1393,19 @@ impl Handler for LongCap {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
+                        // 主窗口刚被提到 TOPMOST 最前，会把独立预览窗口压到它下面
+                        // （遮罩区 alpha=120 会盖暗预览）。这里把预览重新提回最前。
+                        if !self.preview_hwnd.is_invalid() {
+                            let _ = SetWindowPos(
+                                self.preview_hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_STEP + 1 {
@@ -1349,6 +1425,7 @@ impl Handler for LongCap {
                     uninstall_scroll_hook();
                     let _ = KillTimer(Some(hwnd), TIMER_STEP + 1);
                     crate::longcap_preview::close(self.preview_hwnd);
+                    self.preview_hwnd = HWND::default();
                     crate::win32::app::quit(exit_code::CLOSE);
                     LRESULT(0)
                 }
@@ -1562,6 +1639,63 @@ mod tests {
         cur[5] = 0xFF00_0000 | (255u32 << 8);
         assert_eq!(wechat_get_offset(&f, &cur, w, h, 600), 0,
             "页面底部静止时不应再追加内容");
+    }
+
+    /// 可信度①：两帧内容完全不相关（切标签/弹窗）必须判失配返回 0。
+    /// 否则会按一个随机位移追加内容 → 错位且无法自愈。
+    #[test]
+    fn unrelated_frames_are_rejected() {
+        let (w, h) = (300usize, 400usize);
+        let tex = |seed: u32, r: usize, c: usize| -> u32 {
+            let mut x = (r as u32)
+                .wrapping_mul(0x9E37_79B1)
+                .wrapping_add(seed.wrapping_mul(0x85EB_CA77))
+                ^ (c as u32).wrapping_mul(0x27D4_EB2D);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        let a: Vec<u32> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| tex(1, r, c)).collect::<Vec<_>>())
+            .collect();
+        let b: Vec<u32> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| tex(999, r, c)).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            wechat_get_offset(&a, &b, w, h, 600),
+            0,
+            "完全不相关的两帧必须判失配，不能返回随机位移"
+        );
+    }
+
+    /// 可信度②：真实滚动超出可检出范围时必须返回 0（拒帧），
+    /// 不能返回贴着搜索上界的错误位移（那会少追加内容造成丢字）。
+    #[test]
+    fn out_of_range_scroll_is_rejected_not_truncated() {
+        let (w, h) = (300usize, 400usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        let page = |r: usize, c: usize| -> u32 { tex(r, c) };
+        let frame = |top: usize| -> Vec<u32> {
+            (0..h)
+                .flat_map(|r| (0..w).map(move |c| page(top + r, c)).collect::<Vec<_>>())
+                .collect()
+        };
+        let prev = frame(0);
+        // 滚动量远大于可检出范围（limit <= h/2 = 200）
+        let cur = frame(1900);
+        let got = wechat_get_offset(&prev, &cur, w, h, 600);
+        assert_eq!(
+            got, 0,
+            "超出可检出范围的滚动必须拒帧（实际返回 {got}，绝不能是边界值）"
+        );
     }
 
     /// 固定列判定：左侧不动、右侧滚动 → 左侧判固定，右侧判滚动
