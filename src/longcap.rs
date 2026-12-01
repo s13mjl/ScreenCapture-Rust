@@ -123,6 +123,10 @@ pub struct LongCap {
     preview_last_h: i32,
     /// 预览窗口是否已经定位过（工具条位置确定后定位一次）
     preview_placed: bool,
+    /// 状态提示文本（对应微信"截图中断/已达最大长度"提示）
+    notice: String,
+    /// 提示过期时刻
+    notice_until: Option<std::time::Instant>,
 }
 
 pub fn create() -> Option<HWND> {
@@ -169,6 +173,8 @@ pub fn create() -> Option<HWND> {
         preview_hwnd: HWND::default(),
         preview_last_h: -1,
         preview_placed: false,
+        notice: String::new(),
+        notice_until: None,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -201,6 +207,28 @@ pub fn create() -> Option<HWND> {
 }
 
 impl LongCap {
+    /// 显示一条状态提示（对应微信 show_broken_toast / 已达最大长度）。
+    /// 绝对要点：提示只画在**选区之外**的遮罩区。若画进选区内，
+    /// 抓屏会把它带进下一帧 → 匹配持续失败 → 死循环。
+    fn set_notice(&mut self, text: &str) {
+        let now = std::time::Instant::now();
+        // 同一提示在有效期内只续期、不重复触发重绘（避免每帧都重绘导致闪烁）。
+        // 注意不能按"剩余寿命"节流：旧实现用 until-now>800 判断，
+        // 结果刚显示 A 提示后 1.4 秒内的新提示 B 会被丢弃；
+        // 而"已达最大长度"是一次性事件（抓帧定时器已停，不会重试）→ 永远不显示。
+        if self.notice == text {
+            if let Some(until) = self.notice_until {
+                if until > now {
+                    self.notice_until = Some(now + std::time::Duration::from_millis(2200));
+                    return;
+                }
+            }
+        }
+        self.notice = text.to_string();
+        self.notice_until = Some(now + std::time::Duration::from_millis(2200));
+        self.invalidate_all();
+    }
+
     /// 取结果图的有效部分（缓冲区容量可能大于实际高度）。
     /// 仅在保存/预览等低频路径调用，避免热路径 O(n) 拷贝。
     fn result_cropped(&self) -> Option<Bitmap> {
@@ -360,6 +388,37 @@ impl LongCap {
 
             if let Some(bar) = self.bar.as_ref() {
                 bar.paint(&g, Point::new(0, 0));
+            }
+
+            // 状态提示：候选位置依次尝试"屏幕顶部中央""屏幕底部中央"，
+            // 只有当矩形与选区完全不相交时才绘制（否则会被抓进结果图）。
+            if !self.notice.is_empty() {
+                if let Some(until) = self.notice_until {
+                    if until > std::time::Instant::now() {
+                        let font = gfx::text_font(11.0 * s, false, false);
+                        let (tw, th) = gfx::measure_text(&self.notice, &font, true);
+                        let bw = tw as i32 + (24.0 * s) as i32;
+                        let bh = (th as i32).max((22.0 * s) as i32) + (8.0 * s) as i32;
+                        let bx = ((self.w - bw) / 2).max(0);
+                        let cands = [(12.0 * s) as i32, self.h - bh - (12.0 * s) as i32];
+                        for &by in cands.iter() {
+                            if by < 0 || by + bh > self.h {
+                                continue;
+                            }
+                            let r = Rect::new(bx, by, bw, bh);
+                            if r.intersects(&m) {
+                                continue; // 会入镜，换下一个位置
+                            }
+                            g.fill_rect(gfx::argb(215, 20, 20, 20), &r);
+                            let pn = Pen::new(0xFFFF_FFFF, 1.0 * s);
+                            g.draw_rect_i(&pn, &r);
+                            g.draw_text(
+                                &self.notice, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true,
+                            );
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -624,6 +683,8 @@ impl LongCap {
         self.result_h = 0;
         self.result_cap = 0;
         self.cap_reached_max = false;
+        self.notice.clear();
+        self.notice_until = None;
 
         // 先置标志再重绘：选区变成完全穿透，让滚轮落到目标窗口
         self.cap_started = true;
@@ -711,8 +772,10 @@ impl LongCap {
         //    持续抓帧(60ms)下相邻帧位移通常 <150px。
         let d = wechat_get_offset(p1, p2, w, h, 600);
         if d <= 0 {
-            // 静止帧/失配：不拼接，但刷新基准帧，避免基准陈旧导致后续算不出位移。
-            window::log("cap_step: no scroll (d=0)");
+            // 有画面变化但求不出可靠位移 = 失配（对应微信"截图中断"提示）。
+            // 不拼接，但刷新基准帧，避免基准陈旧导致后续一直算不出位移。
+            window::log("cap_step: 失配，跳过本帧");
+            self.set_notice(t(crate::app::lang(), "capBroken"));
             self.img1 = Some(img2);
             return;
         }
@@ -727,6 +790,7 @@ impl LongCap {
                     let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
                 }
                 window::log("cap_step: 达到 max_height 上限，停止抓帧");
+                self.set_notice(t(crate::app::lang(), "capMaxLen"));
             }
             return;
         }
@@ -1421,6 +1485,16 @@ impl Handler for LongCap {
                         );
                         // 主窗口刚被提到 TOPMOST 最前，会把独立预览窗口压到它下面
                         // （遮罩区 alpha=120 会盖暗预览）。这里把预览重新提回最前。
+                        // 清理过期的状态提示
+                        if !self.notice.is_empty() {
+                            if let Some(until) = self.notice_until {
+                                if until <= std::time::Instant::now() {
+                                    self.notice.clear();
+                                    self.notice_until = None;
+                                    self.invalidate_all();
+                                }
+                            }
+                        }
                         if !self.preview_hwnd.is_invalid() {
                             let _ = SetWindowPos(
                                 self.preview_hwnd,
