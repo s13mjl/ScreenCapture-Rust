@@ -328,11 +328,19 @@ impl LongCap {
     /// 仅在保存/预览等低频路径调用，避免热路径 O(n) 拷贝。
     fn result_cropped(&self) -> Option<Bitmap> {
         let buf = self.img_result.as_ref()?;
+        if !buf.is_valid() {
+            return None;
+        }
         let h = self.result_h.max(1).min(buf.h);
         if h >= buf.h {
-            return Some(buf.clone_bitmap());
+            let c = buf.clone_bitmap();
+            return if c.is_valid() { Some(c) } else { None };
         }
+        // 保存 20000 行时这里要分配约 150MB，可能失败
         let out = Bitmap::new(buf.w, h);
+        if !out.is_valid() {
+            return None;
+        }
         buf.blit_to(out.hdc, 0, 0, &Rect::new(0, 0, buf.w, h));
         Some(out)
     }
@@ -445,12 +453,19 @@ impl LongCap {
                     // 缩放好缩略图交给独立预览窗口（窗口自己画边框）
                     // 直接按有效高度采样缩放，不 clone 整张长图（性能）
                     let scaled = crate::win32::gdi::scale_bitmap_region(res, rh, tw, th);
-                    crate::longcap_preview::update(
-                        self.preview_hwnd, scaled,
-                        tx + self.ox, ty + self.oy, tw, th,
-                    );
-                    self.preview_last_h = self.result_h;
-                    self.preview_placed = true;
+                    if scaled.is_valid() {
+                        crate::longcap_preview::update(
+                            self.preview_hwnd, scaled,
+                            tx + self.ox, ty + self.oy, tw, th,
+                        );
+                        self.preview_last_h = self.result_h;
+                        self.preview_placed = true;
+                    } else {
+                        // 分配失败：不推送无效位图（预览保持上一次内容）。
+                        // 注意不能用 return —— paint 后面还有 UpdateLayeredWindow，
+                        // 提前返回会让整个遮罩窗口停止刷新。
+                        window::log("预览缩放失败（内存不足）");
+                    }
                 }
             }
 
@@ -820,8 +835,31 @@ impl LongCap {
         self.result_cap = (self.result_h * 2).max(2048);
         if let Some(src) = self.img1.as_ref() {
             let buf = Bitmap::new(src.w, self.result_cap);
-            src.blit_to(buf.hdc, 0, 0, &Rect::new(0, 0, src.w, src.h));
-            self.img_result = Some(buf);
+            if !buf.is_valid() {
+                // 内存不足：退回到刚好一屏的容量，至少保证首帧能用。
+                // 注意这个分支**不能 return**：后面的钩子与定时器安装必须执行，
+                // 否则 cap_step 永不运行、滚轮无反应、ESC 也失效，界面会卡死。
+                window::log("start_cap: 结果缓冲分配失败，降级为一屏容量");
+                self.result_cap = src.h;
+                let small = Bitmap::new(src.w, src.h);
+                if !small.is_valid() {
+                    window::log("start_cap: 连一屏缓冲都分配失败，放弃本次长截图");
+                    self.cap_started = false;
+                    self.img_result = None;
+                    self.result_h = 0;
+                    // 回到可框选状态：若停在 ST_CAPLONG，界面会显示"开始"提示，
+                    // 但 WM_LBUTTONUP 只在 state<ST_CAPLONG 时才重新 start_cap，
+                    // 用户将无法重试也无法正常退出（只能右键）。
+                    self.state = ST_TOOL;
+                    self.invalidate_all();
+                    return;
+                }
+                src.blit_to(small.hdc, 0, 0, &Rect::new(0, 0, src.w, src.h));
+                self.img_result = Some(small);
+            } else {
+                src.blit_to(buf.hdc, 0, 0, &Rect::new(0, 0, src.w, src.h));
+                self.img_result = Some(buf);
+            }
         } else {
             self.img_result = None;
         }
@@ -917,6 +955,16 @@ impl LongCap {
             let new_cap = ((old_h + d) * 2).max(2048).min(MAX_HEIGHT);
             let rw = self.img_result.as_ref().map(|b| b.w).unwrap_or(img1.w);
             let big = Bitmap::new(rw, new_cap);
+            if !big.is_valid() {
+                // 内存不足：停止继续增长（保留已截内容），提示用户先保存
+                window::log("cap_step: 扩容失败（内存不足），停止抓帧");
+                self.cap_reached_max = true;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1);
+                }
+                self.set_notice(t(crate::app::lang(), "memLow"));
+                return;
+            }
             if let Some(old) = self.img_result.as_ref() {
                 old.blit_to(big.hdc, 0, 0, &Rect::new(0, 0, rw, old_h));
             }
@@ -951,6 +999,8 @@ impl LongCap {
         // 先确认有内容再清理资源：否则无内容时会停掉抓帧+关掉预览，
         // 界面永久卡住（既不能继续滚动也无法保存）。
         let Some(img) = self.result_cropped() else {
+            window::log("save_clipboard: 生成图片失败（内存不足？）");
+            self.set_notice(t(crate::app::lang(), "memLow"));
             return;
         };
         util::img_to_clipboard(&img);
@@ -967,6 +1017,8 @@ impl LongCap {
         // 同上：用户在选择对话框点"取消"时必须保持可继续抓取的状态，
         // 不能提前停掉定时器/关闭预览。
         let Some(img) = self.result_cropped() else {
+            window::log("save_file: 生成图片失败（内存不足？）");
+            self.set_notice(t(crate::app::lang(), "memLow"));
             return;
         };
         // 保存对话框是模态的，期间必须暂停 ESC 键盘钩子：
@@ -992,6 +1044,8 @@ impl LongCap {
     fn pin(&mut self) {
         // 先确认有内容在，再清理资源；否则无内容时会停抓帧、关预览却什么都不做
         let Some(img) = self.result_cropped() else {
+            window::log("pin: 生成图片失败（内存不足？）");
+            self.set_notice(t(crate::app::lang(), "memLow"));
             return;
         };
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_STEP + 1); }
@@ -1214,7 +1268,8 @@ fn wechat_fixed_columns(
     prev: &[u32], cur: &[u32], w: usize, h: usize, d: usize,
 ) -> Vec<bool> {
     let mut fixed = vec![false; w];
-    if d == 0 || d >= h {
+    // 防御：调用方虽已校验，但本函数是公开的，长度不符时直接返回"全非固定"
+    if w == 0 || h == 0 || d == 0 || d >= h || prev.len() != w * h || cur.len() != w * h {
         return fixed;
     }
     let gray = |p: u32| -> i32 {

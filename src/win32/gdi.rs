@@ -86,13 +86,26 @@ impl Bitmap {
         (self.w * 4) as usize
     }
 
+    /// 位图是否分配成功。CreateDIBSection 在内存不足时会失败并返回空 bits，
+    /// 此时 pixels()/pixels_mut() 若照常构造切片就是未定义行为（直接崩溃）。
+    /// 大分配（如长截图 20000 行结果缓冲 ≈150MB）必须先检查这里。
     #[inline]
+    pub fn is_valid(&self) -> bool {
+        !self.bits.is_null()
+    }
+
     pub fn pixels(&self) -> &[u32] {
+        if self.bits.is_null() {
+            return &[];
+        }
         unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }
     }
 
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [u32] {
+        if self.bits.is_null() {
+            return &mut [];
+        }
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
     }
 
@@ -155,7 +168,13 @@ impl Bitmap {
 
     pub fn clone_bitmap(&self) -> Bitmap {
         let mut b = Bitmap::new(self.w, self.h);
-        b.pixels_mut().copy_from_slice(self.pixels());
+        // 长度必须校验：目标分配可能失败（空切片），此时 copy_from_slice
+        // 会因长度不匹配 panic（release 配置是 panic=abort，直接崩溃）。
+        let src = self.pixels();
+        let dst = b.pixels_mut();
+        if !dst.is_empty() && dst.len() == src.len() {
+            dst.copy_from_slice(src);
+        }
         b
     }
 }
@@ -496,6 +515,9 @@ pub fn scale_bitmap_region(src: &Bitmap, src_h: i32, nw: i32, nh: i32) -> Bitmap
     let nh = nh.max(1);
     let sh = src_h.clamp(1, src.h);
     let mut dst = Bitmap::new(nw, nh);
+    if !dst.is_valid() {
+        return dst; // 同上：避免空切片索引越界
+    }
     let sx = src.w as f32 / nw as f32;
     let sy = sh as f32 / nh as f32;
     let sp = src.pixels();
@@ -540,6 +562,11 @@ pub fn scale_bitmap(src: &Bitmap, nw: i32, nh: i32) -> Bitmap {
         return src.clone_bitmap();
     }
     let mut dst = Bitmap::new(nw, nh);
+    if !dst.is_valid() {
+        // 分配失败：直接返回空位图，调用方用 is_valid 判断。
+        // 绝不能继续往下走——dp 是空切片，dp[y*nw+x] 会越界 panic。
+        return dst;
+    }
     let sx = src.w as f32 / nw as f32;
     let sy = src.h as f32 / nh as f32;
     let sp = src.pixels();
@@ -581,6 +608,11 @@ pub fn scale_bitmap(src: &Bitmap, nw: i32, nh: i32) -> Bitmap {
 pub fn save_png(path: &str, bmp: &Bitmap, quality: i32) -> bool {
     use png::{BitDepth, ColorType, Compression, Encoder};
     use std::io::Write as _;
+
+    // 位图无效（分配失败）时不要写出空/损坏的 PNG
+    if !bmp.is_valid() {
+        return false;
+    }
 
     let file = match std::fs::File::create(path) {
         Ok(f) => f,

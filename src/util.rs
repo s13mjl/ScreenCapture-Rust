@@ -13,6 +13,9 @@ pub fn save_to_file(img: &Bitmap) -> bool {
     let quality = c.compress_quality;
     let size = c.compress_size;
 
+    if !img.is_valid() {
+        return false; // 源图无效（内存不足），不要写出损坏文件
+    }
     let scaled = if size != 100 && size > 0 {
         gdi::scale_bitmap(
             img,
@@ -22,6 +25,9 @@ pub fn save_to_file(img: &Bitmap) -> bool {
     } else {
         img.clone_bitmap()
     };
+    if !scaled.is_valid() {
+        return false; // 缩放/克隆分配失败
+    }
 
     if save_path.to_uppercase().ends_with(".PNG") {
         return gdi::save_png(save_path, &scaled, quality);
