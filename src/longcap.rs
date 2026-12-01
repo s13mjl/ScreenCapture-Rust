@@ -54,12 +54,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
 fn install_scroll_hook(hwnd: HWND, area: RECT) {
     unsafe {
         HOOK_AREA = area;
-    }
-    unsafe {
+        // 关键：HOOK_OWNER 必须每次都更新为当前窗口。
+        // 旧实现只在"首次安装"时设置：若上一轮的钩子未被卸载（异常退出路径），
+        // 新一轮截图时钩子仍指向已销毁的旧窗口，滚轮消息 PostMessage 到无效
+        // hwnd 全部失败 → 用户滚轮完全不触发抓帧（表现为"长截图没反应"）。
+        HOOK_OWNER = hwnd;
         if !MOUSE_HOOK.0.is_null() {
             return;
         }
-        HOOK_OWNER = hwnd;
         if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) {
             MOUSE_HOOK = h;
         }

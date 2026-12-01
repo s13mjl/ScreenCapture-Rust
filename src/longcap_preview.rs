@@ -153,7 +153,10 @@ pub fn create() -> Option<HWND> {
     unsafe {
         // 关键：从所有屏幕抓取中排除（微信 SetExcludeHwnds / DisplayAffinity 机制）。
         // 这是独立小窗口，不做高频全屏更新，不会造成卡死。
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            // 设置失败时预览会出现在结果图里，必须能诊断到
+            crate::win32::window::log(&format!("preview: WDA 设置失败 {:?}", e));
+        }
         // 创建时全透明，避免闪一下白块
         let mut size = SIZE { cx: 1, cy: 1 };
         let mut src = POINT { x: 0, y: 0 };
