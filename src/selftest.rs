@@ -362,6 +362,51 @@ pub fn longcap_e2e(dir: &str) {
         ));
     }
 
+    // 场景F：超高吸顶栏（固定区 > 半屏）+ 底部滚动。
+    // 真实浏览器实测发现：400px 固定头部时行变化全在屏幕底部，
+    // 采样行若按纹理强度挑会落在最下方 -> last_row≈h-2 -> limit 只剩 1~2px
+    // -> 真实滚动 180px 完全检不出（差异率 8% 却返回位移 0）。
+    // 修复后按位置优先选采样行，本场景必须能检出。
+    {
+        let sticky = 400usize; // 固定头部高度（超过 h/2=360）
+        let dd = 180usize;
+        let fr = |top: usize| -> Vec<u32> {
+            let mut f = vec![0u32; W * H];
+            for r in 0..H {
+                for c in 0..W {
+                    f[r * W + c] = if r < sticky {
+                        // 固定头部：每帧完全相同（模拟渐变 banner）
+                        0xFF00_0000 | (((c as u32) * 2 + 40) << 16)
+                    } else {
+                        page[(top + r) * W + c]
+                    };
+                }
+            }
+            f
+        };
+        let a = fr(0);
+        let b = fr(dd);
+        let got = crate::longcap::wechat_get_offset(&a, &b, W, H, 600);
+        extra_report.push_str(&format!(
+            "F 超高吸顶栏(400px固定)+滚动180: 检出位移={got} (期望{dd})
+"
+        ));
+        // 再验证拼接内容正确
+        let mut res = vec![0u32; W * CAP];
+        res[..W * H].copy_from_slice(&a);
+        let added = stitch_frame(&a, &b, W, H, &mut res, W, H, 600);
+        let mut mm = 0usize;
+        for r in sticky..(H + added).min(H + dd) {
+            for c in 0..W {
+                if res[r * W + c] != page[r * W + c] { mm += 1; }
+            }
+        }
+        extra_report.push_str(&format!(
+            "  stitch 追加={added} 内容不匹配={mm}
+"
+        ));
+    }
+
     // 场景E：重复纹理（每行完全相同，位移不可判定；只要求不崩、不追加垃圾）
     {
         let flat = vec![0xFF00_8080u32; W * H];
@@ -502,6 +547,36 @@ pub fn longcap_live(dir: &str) {
     let added = stitch_frame(f1.pixels(), f2.pixels(), wu, hu, &mut result, wu, hu, 600);
     report.push_str(&format!("stitch_frame 追加行数={added} (应等于 d)
 "));
+
+    // 诊断：行级变化分布（每 32 行一组），用于定位"固定区 vs 滚动区"
+    {
+        let mut diag = String::from("
+行变化分布(每32行一组, 值=变化采样点数):
+");
+        let mut r = 0usize;
+        while r < hu {
+            let mut diff = 0usize;
+            let end = (r + 32).min(hu);
+            for rr in r..end {
+                let mut c = 0usize;
+                while c < wu {
+                    if f1.pixels()[rr * wu + c] != f2.pixels()[rr * wu + c] {
+                        diff += 1;
+                    }
+                    c += 8;
+                }
+            }
+            if diff > 0 {
+                diag.push_str(&format!("  y={:4}..{:4}: {:5}
+", r, end, diff));
+            } else {
+                diag.push_str(&format!("  y={:4}..{:4}: 0 (固定)
+", r, end));
+            }
+            r += 32;
+        }
+        report.push_str(&diag);
+    }
 
     // 导出前后两帧便于目视
     let mut b1 = Bitmap::new(w, hgt);

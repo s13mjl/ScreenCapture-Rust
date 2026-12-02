@@ -1195,10 +1195,19 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             r += 1;
         }
     }
+    // 采样行必须"真的滚动过"：要求该行有 **至少 4% 的采样点**发生变化。
+    // 硬证据（真实浏览器测试，400px 固定头部）：
+    //   固定头部因渐变渲染抖动，每行会有零星几个像素变化 -> row_diff>0
+    //   -> 被选为采样行；但这些行在两帧中内容相同，SSD 在 d=0 处最优，
+    //   于是判定"没有滚动"，整页都截不动（差异率 8.5% 却返回位移 0）。
+    //   而真正的滚动行（文字/图片）变化比例通常 20% 以上，
+    //   白底文档的文字行也有 ~10-20%，4% 阈值能可靠区分两者。
+    let cols = (w + STEP - 1) / STEP;
+    let min_diff = (cols * 4 / 100).max(2);
     let build_cand = |max_r: usize| -> Vec<(u32, usize)> {
         (0..max_r)
             .map(|r| (row_tex[r], r))
-            .filter(|&(_, r)| row_diff[r] > 0 && row_tex[r] > 0)
+            .filter(|&(_, r)| row_diff[r] >= min_diff as u32 && row_tex[r] > 0)
             .collect()
     };
     // 分级选行：**位置优先保证搜索范围，其次才是纹理质量**。
@@ -1228,7 +1237,12 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
         tried.push(max_r);
         let mut cand = build_cand(max_r);
         if cand.len() >= 8 {
-            cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            // 按**位置升序**取最靠上的 16 行（而不是按纹理强度）。
+            // 硬证据（真实浏览器 400px 固定头部）：可滚动的行全在屏幕底部
+            // (y=512..792)，若按纹理排序选中靠下的行，last_row≈790
+            // -> limit = h-last_row-1 只剩 1~2px -> 真实滚动 180px 完全检不出。
+            // 靠上的滚动行才允许更大的 d，搜索范围优先。
+            cand.sort_by_key(|&(_, r)| r);
             rows = pick_rows(&cand);
             break;
         }
@@ -1239,7 +1253,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
         if cand.is_empty() {
             return 0;
         }
-        cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        cand.sort_by_key(|&(_, r)| r);
         rows = pick_rows(&cand);
     }
     let last_row = rows[rows.len() - 1];
@@ -1373,6 +1387,12 @@ pub fn wechat_splice(
     if old_h + d > cap {
         return false;
     }
+    // 说明：曾尝试按"行"检测固定条（屏幕底部状态栏/任务栏），
+    // 但状态栏内容每帧都在变（行/列/字符数），部分行达不到阈值，
+    // 结果只有部分行被填背景，出现"半截状态栏"残影，比完整重复更难看。
+    // 且若放宽阈值到能覆盖整条，会把页面底部的正常内容也误填背景（丢内容）。
+    // 权衡后不做行级处理：状态栏重复属滚动截图的固有限制，与微信一致。
+
     // 逐列判定固定/滚动 + 安全网
     let mut fixed = wechat_fixed_columns(prev, cur, w, h, d);
     let fixed_cnt = fixed.iter().filter(|&&f| f).count();
@@ -1401,7 +1421,11 @@ pub fn wechat_splice(
         let drow = (old_h + r) * rw;
         let srow = (src_top + r) * w;
         for c in 0..w.min(rw) {
-            result[drow + c] = if fixed[c] { bg } else { cur[srow + c] | 0xFF00_0000 };
+            result[drow + c] = if fixed[c] {
+                bg
+            } else {
+                cur[srow + c] | 0xFF00_0000
+            };
         }
     }
     true
