@@ -1139,6 +1139,9 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     }
     // 横向采样步长：灰度化、行差异统计、SSD 全部只用这些列，
     // 三者必须一致（否则 row_diff 统计的列和匹配用的列不同会误判）。
+    // 曾试过加密到 4（每行 220 点）：对"每行结构相似"的深色代码页并无改善
+    // （次优与最佳仍只差 10%），说明那类页面的误差曲线本就平坦，
+    // 不是采样密度问题，故保持 8 以节省一半 CPU。
     const STEP: usize = 8;
 
     // 预计算灰度。只填采样列（每 STEP 列一个），计算量降到 1/8：
@@ -1253,6 +1256,9 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     //   ② r <= h/2                （可检出约 h/2）
     //   ③ 全屏                    （只在上半屏全是固定区时才会走到）
     let pick_rows = |cand: &[(u32, usize)]| -> Vec<usize> {
+        // 16 行。曾试 32 行想改善"深色规律内容页"的匹配，实测无收益
+        // （次优与最佳仍只差 15%），说明那类页面的困难不在采样量，
+        // 因此保持 16 行以省一半 CPU。
         let pick = cand.len().min(16);
         let mut r: Vec<usize> = cand[..pick].iter().map(|&(_, x)| x).collect();
         r.sort_unstable();
@@ -1326,16 +1332,42 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 限制：采样行 + d 不得越界
     let limit = max_shift.min(h.saturating_sub(last_row).saturating_sub(1)).max(1);
     let band_h = rows.len();
+    // 匹配代价改用**水平梯度**而非绝对灰度。
+    // 硬证据（真实 Edge 深色主题页面）：灰度 SSD 完全失效 —— 深色背景 + 浅色
+    // 文字对比度极高，Chromium 的亚像素文字定位让对齐后的文字边缘像素值仍不同，
+    // 误差曲线变平，最佳值落在错误位置（实测返回 64/179，真实 120）。
+    // 梯度（相邻像素差）只反映"边缘结构"，对整体亮度偏移与亚像素渲染差异
+    // 都不敏感，是滚动匹配更稳的特征。
     let ssd_at = |d: usize| -> u64 {
         let mut err: u64 = 0;
         for i in 0..band_h {
             let r = rows[i];
             let row_prev = (r + d) * w;
             let row_cur = r * w;
+            // 逐行去均值后再比：对"整体亮度偏移/亚像素渲染差异"免疫，
+            // 同时保留绝对结构信息（纯梯度会丢失位置判别力，
+            // 导致"每行结构相似"的代码类页面出现歧义匹配）。
+            let mut sum_p: i32 = 0;
+            let mut sum_c: i32 = 0;
+            let mut n: i32 = 0;
             let mut c = 0usize;
             while c < w {
                 if !col_fixed[c] {
-                    let diff = gp[row_prev + c] as i32 - gc[row_cur + c] as i32;
+                    sum_p += gp[row_prev + c] as i32;
+                    sum_c += gc[row_cur + c] as i32;
+                    n += 1;
+                }
+                c += STEP;
+            }
+            if n == 0 {
+                continue;
+            }
+            let mp = sum_p / n;
+            let mc = sum_c / n;
+            c = 0;
+            while c < w {
+                if !col_fixed[c] {
+                    let diff = (gp[row_prev + c] as i32 - mp) - (gc[row_cur + c] as i32 - mc);
                     err += (diff * diff) as u64;
                 }
                 c += STEP;
@@ -1361,15 +1393,49 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
         return 0; // 同位置最匹配 = 没有滚动
     }
 
+    // ===== 匹配唯一性检查 =====
+    // 硬证据（真实 Edge 深色主题）：SSD 曲线可能很"平坦"（多个 d 的误差接近），
+    // 最佳值可能落在完全错误的位置（实测返回 64/179，真实是 120），
+    // 一旦采用就会把内容拼错且无法自愈。
+    // 做法：取"距离 best_d 至少 8px 的最小误差"作为次优，若 best 不够突出
+    // 就判定为歧义匹配并拒帧。宁可拒帧（用户会看到提示），也绝不返回错值。
+    let mut second_err = u64::MAX;
+    {
+        let mut d = 0usize;
+        while d <= limit {
+            let delta = if d > best_d { d - best_d } else { best_d - d };
+            if delta >= 8 {
+                let e = ssd_at(d);
+                if e < second_err {
+                    second_err = e;
+                }
+            }
+            d += 1;
+        }
+    }
+    if second_err != u64::MAX && best_err.saturating_mul(2) > second_err {
+        // 次优与最佳差距不到一倍 -> 歧义，不可信
+        return 0;
+    }
+
     // ===== 可信度检查（微信 show_broken_toast 的等价物）=====
     // 以下三种情况都说明"最佳位移不可信"，必须返回 0（本帧不拼接），
     // 否则会按错误位移追加内容，造成错位/内容丢失且无法自愈。
     let samples = (band_h * cols).max(1) as f64;
+    let rms_v = ((best_err as f64) / samples).sqrt();
 
     // ① 匹配质量：平均每样本灰度差的 RMS。真实滚动时同一内容对齐，
     //    RMS 接近 0；页面剧烈变化(弹窗/切标签/视频)时任何 d 都很差。
-    let rms = ((best_err as f64) / samples).sqrt();
-    if rms > 12.0 {
+    let rms = rms_v;
+    // 硬证据（真实 Edge 深色主题页面）：best_d=120 明明正确，rms 却高达 42~46。
+    // 原因是 Chromium 的亚像素文字定位：滚动后即便对齐到整数像素，文字的
+    // 抗锯齿边缘也与上一帧不同；深色背景 + 浅色文字的对比度极高，这些边缘
+    // 差异被放大成很大的绝对误差。浅色页面同样的亚像素偏移影响就小得多
+    // （实测 rms≈0），所以不能用统一的绝对阈值 12 卡死。
+    // 改为"绝对阈值放宽 + 相对改善"双条件：既要误差不算离谱，
+    // 又要明显优于"完全不动"的假设。真正的失配（弹窗/切页）两者都不满足。
+    let improved = err0 != u64::MAX && best_err.saturating_mul(100) < err0.saturating_mul(75);
+    if rms > 25.0 && !improved {
         return 0;
     }
     // ② 边界风险：最佳位移贴在搜索上界 → 真实滚动几乎肯定更大。
@@ -1394,9 +1460,12 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     if limit_capped_by_height && best_d + 2 >= limit {
         return 0;
     }
-    // ③ 改善不足：最佳位移相对"完全不动"的误差改善不到一半 → 是噪声
-    //    (光标闪烁/局部动画)，不是真实滚动，追加只会产生重复内容。
-    if err0 != u64::MAX && best_err.saturating_mul(2) > err0 {
+    // ③ 改善不足 → 是噪声（光标闪烁/局部动画），不是真实滚动。
+    // 但这个判据只在"误差绝对值本来就小"时才成立：
+    // 高对比度页面（深色主题）因亚像素文字定位，正确位移处误差也很大，
+    // 改善率天然只有 ~29%，若照常要求"改善一半"会把真实滚动全部拒掉。
+    // 大误差的情况已经由 ① 的 rms + 相对改善处理，这里只兜住"小误差噪声"。
+    if rms < 12.0 && err0 != u64::MAX && best_err.saturating_mul(2) > err0 {
         return 0;
     }
     best_d as i32

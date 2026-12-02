@@ -503,6 +503,63 @@ pub fn longcap_e2e(dir: &str) {
         ));
     }
 
+    // 场景I：深色主题页面（背景深色、文字浅色）。很多开发者/夜间模式页面如此。
+    {
+        let dd = 150usize;
+        // 注意：不能用 r % 30 这类周期结构 —— 滚动量若正好是周期的整数倍，
+        // 两帧内容会完全相同，任何算法都检不出（这不是产品缺陷）。
+        let page_dark = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            // 约 25% 像素是浅色"文字"，其余深色背景
+            if (x >> 24) < 64 { 0xFFE0_E0E0 } else { 0xFF1E_1E1E }
+        };
+        let fr = |top: usize| -> Vec<u32> {
+            (0..H)
+                .flat_map(|r| (0..W).map(move |c| page_dark(top + r, c)).collect::<Vec<_>>())
+                .collect()
+        };
+        let a = fr(0);
+        let b = fr(dd);
+        let got = crate::longcap::wechat_get_offset(&a, &b, W, H, 600);
+        let mut res = vec![0u32; W * CAP];
+        res[..W * H].copy_from_slice(&a);
+        let added = stitch_frame(&a, &b, W, H, &mut res, W, H, 600);
+        let mut mm = 0usize;
+        for r in 0..(H + added).min(H + dd) {
+            for c in 0..W {
+                if res[r * W + c] != page_dark(r, c) { mm += 1; }
+            }
+        }
+        extra_report.push_str(&format!(
+            "I 深色主题+滚动150: 位移={got}(期望{dd}) 追加={added} 不匹配={mm}
+"
+        ));
+    }
+
+    // 场景J：快速大滚动（一次滚 800px，超出 max_shift=600 的可检出范围）。
+    // 必须拒帧（返回 0），绝不能返回一个错误的位移把内容拼错。
+    {
+        let fr = |top: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(W * H);
+            for r in 0..H {
+                let base = (top + r) * W;
+                v.extend_from_slice(&page[base..base + W]);
+            }
+            v
+        };
+        let a = fr(0);
+        let b = fr(800);
+        let got = crate::longcap::wechat_get_offset(&a, &b, W, H, 600);
+        extra_report.push_str(&format!(
+            "J 快速大滚动800px(超范围): 位移={got} (期望0=拒帧，绝不能拼错)
+"
+        ));
+    }
+
     // 场景E：重复纹理（每行完全相同，位移不可判定；只要求不崩、不追加垃圾）
     {
         let flat = vec![0xFF00_8080u32; W * H];
@@ -684,6 +741,32 @@ pub fn longcap_live(dir: &str) {
 
     // ---- 多次滚动完整拼接（最接近实际使用）----
     {
+        // 先把页面滚回顶部：多次运行测试会把页面滚到底部，
+        // 到底后内容不再变化，"位移=0" 是正确行为却会误导判断。
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                x + w / 2, y + hgt / 2,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            for _ in 0..40 {
+                let mut inp = INPUT::default();
+                inp.r#type = INPUT_MOUSE;
+                inp.Anonymous = windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 120i32 as u32, // 正值 = 向上
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                };
+                let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
         let cap = 8192usize;
         let mut acc = vec![0u32; wu * cap];
         // 关键：上面的 3 格滚轮已经把页面滚走了，这里必须**重新取基准帧**，
@@ -707,8 +790,15 @@ pub fn longcap_live(dir: &str) {
 ");
         for round in 0..8 {
             // 每次滚 1 格：可见滚动区可能很窄（400px 固定头部时只剩约 216px），
-            // 滚太多会超出重叠范围，本就无法可靠匹配。
+            // 滚太多会超出重叠范围，本就无法可靠匹配（此时拒帧是正确行为）。
             unsafe {
+                // 每轮都重新确保窗口在前台、鼠标落在窗口内，
+                // 否则滚轮可能发给别的窗口（表现为"差异率 0.00%"）。
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                    x + w / 2, y + hgt / 2,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(60));
                 for _ in 0..1 {
                     let mut inp = INPUT::default();
                     inp.r#type = INPUT_MOUSE;
