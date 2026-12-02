@@ -407,6 +407,52 @@ pub fn longcap_e2e(dir: &str) {
         ));
     }
 
+    // 场景G：常见网页布局 —— 100px 吸顶导航 + 长内容滚动（最典型的真实场景）
+    {
+        let nav = 100usize;
+        let steps = [60usize, 120, 200, 80];
+        let fr = |top: usize| -> Vec<u32> {
+            let mut f = vec![0u32; W * H];
+            for r in 0..H {
+                for c in 0..W {
+                    f[r * W + c] = if r < nav {
+                        0xFF00_0000 | 0x00202020 // 固定导航条（纯色）
+                    } else {
+                        page[(top + r) * W + c]
+                    };
+                }
+            }
+            f
+        };
+        let mut res = vec![0u32; W * CAP];
+        let f0 = fr(0);
+        res[..W * H].copy_from_slice(&f0);
+        let mut rh = H;
+        let mut prev = f0;
+        let mut scroll = 0usize;
+        let mut bad = 0usize;
+        for &d in steps.iter() {
+            scroll += d;
+            let cur = fr(scroll);
+            let added = stitch_frame(&prev, &cur, W, H, &mut res, W, rh, 600);
+            if added != d { bad += 1; }
+            rh += added;
+            prev = cur;
+        }
+        // 内容校验（跳过固定导航区）
+        let mut mm = 0usize;
+        for r in nav..rh {
+            if r >= page.len() / W { break; }
+            for c in 0..W {
+                if res[r * W + c] != page[r * W + c] { mm += 1; }
+            }
+        }
+        extra_report.push_str(&format!(
+            "G 常见网页(100px吸顶导航)+滚动60/120/200/80: 位移偏差帧={bad} 内容不匹配={mm} 高度={rh}
+"
+        ));
+    }
+
     // 场景E：重复纹理（每行完全相同，位移不可判定；只要求不崩、不追加垃圾）
     {
         let flat = vec![0xFF00_8080u32; W * H];
@@ -590,16 +636,30 @@ pub fn longcap_live(dir: &str) {
     {
         let cap = 8192usize;
         let mut acc = vec![0u32; wu * cap];
-        let mut prev = f1.pixels().to_vec();
+        // 关键：上面的 3 格滚轮已经把页面滚走了，这里必须**重新取基准帧**，
+        // 否则基准是"页面还没滚"的旧帧，首段内容会被整段跳过
+        // （表现为长图里 005 之后直接跳到 021）。
+        let base = match gdi::capture_screen(x, y, w, hgt) {
+            Some(b) => b,
+            None => {
+                report.push_str("连续拼接：取基准帧失败
+");
+                let _ = std::fs::write(format!("{dir}/longcap_live.txt"), &report);
+                println!("{report}");
+                return;
+            }
+        };
+        let mut prev = base.pixels().to_vec();
         acc[..wu * hu].copy_from_slice(&prev);
         let mut acc_h = hu;
         let mut detail = String::from("
 --- 连续滚动拼接 ---
 ");
         for round in 0..8 {
-            // 每次滚 2 格(240px)
+            // 每次滚 1 格：可见滚动区可能很窄（400px 固定头部时只剩约 216px），
+            // 滚太多会超出重叠范围，本就无法可靠匹配。
             unsafe {
-                for _ in 0..2 {
+                for _ in 0..1 {
                     let mut inp = INPUT::default();
                     inp.r#type = INPUT_MOUSE;
                     inp.Anonymous = windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
@@ -616,7 +676,8 @@ pub fn longcap_live(dir: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            // 等平滑滚动动画结束再抓帧（Edge 默认开启平滑滚动，动画约 200-400ms）
+            std::thread::sleep(std::time::Duration::from_millis(600));
             let Some(fr) = gdi::capture_screen(x, y, w, hgt) else { break };
             let cur = fr.pixels().to_vec();
             let dd = wechat_get_offset(&prev, &cur, wu, hu, 600);
