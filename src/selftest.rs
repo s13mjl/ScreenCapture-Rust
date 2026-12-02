@@ -453,6 +453,56 @@ pub fn longcap_e2e(dir: &str) {
         ));
     }
 
+    // 场景H：左侧 200px 固定侧栏 + 右侧滚动（文档站/管理后台的典型布局）。
+    // 这直接考验逐列固定判定：侧栏必须只出现一次，右侧内容必须连续。
+    {
+        let side = 200usize;
+        let dd = 150usize;
+        let fr = |top: usize| -> Vec<u32> {
+            let mut f = vec![0u32; W * H];
+            for r in 0..H {
+                for c in 0..W {
+                    f[r * W + c] = if c < side {
+                        // 固定侧栏：每帧完全相同，且有明显纹理（模拟菜单项）
+                        if r % 40 < 20 {
+                            0xFF00_0000 | 0x00D8D8DC
+                        } else {
+                            0xFF00_0000 | 0x00B0B4BA
+                        }
+                    } else {
+                        page[(top + r) * W + c]
+                    }
+                }
+            }
+            f
+        };
+        let a = fr(0);
+        let b = fr(dd);
+        let got = crate::longcap::wechat_get_offset(&a, &b, W, H, 600);
+        let mut res = vec![0u32; W * CAP];
+        res[..W * H].copy_from_slice(&a);
+        let added = stitch_frame(&a, &b, W, H, &mut res, W, H, 600);
+        // 右侧内容连续性校验
+        let mut mm = 0usize;
+        for r in 0..(H + added) {
+            if r >= page.len() / W { break; }
+            for c in side..W {
+                if res[r * W + c] != page[r * W + c] { mm += 1; }
+            }
+        }
+        // 侧栏重复校验：追加区的侧栏应当被填成背景（不是又一排菜单）
+        let mut side_dup = 0usize;
+        for r in H..(H + added) {
+            for c in 0..side {
+                if res[r * W + c] != res[H * W + c] { side_dup += 1; }
+            }
+        }
+        extra_report.push_str(&format!(
+            "H 左固定侧栏200px+滚动150: 位移={got}(期望{dd}) 追加={added} 右侧不匹配={mm} 侧栏重复={side_dup}
+"
+        ));
+    }
+
     // 场景E：重复纹理（每行完全相同，位移不可判定；只要求不崩、不追加垃圾）
     {
         let flat = vec![0xFF00_8080u32; W * H];
@@ -681,10 +731,15 @@ pub fn longcap_live(dir: &str) {
             let Some(fr) = gdi::capture_screen(x, y, w, hgt) else { break };
             let cur = fr.pixels().to_vec();
             let dd = wechat_get_offset(&prev, &cur, wu, hu, 600);
+            let mut nd = 0usize;
+            for i in 0..cur.len() {
+                if prev[i] != cur[i] { nd += 1; }
+            }
             let added = stitch_frame(&prev, &cur, wu, hu, &mut acc, wu, acc_h, 600);
             detail.push_str(&format!(
-                "round{round}: 测得位移={dd} 追加={added} 累计高度={}
+                "round{round}: 差异率={:.2}% 测得位移={dd} 追加={added} 累计高度={}
 ",
+                nd as f64 * 100.0 / cur.len() as f64,
                 acc_h + added
             ));
             acc_h += added;

@@ -1163,6 +1163,38 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     };
     let gp = to_gray(prev);
     let gc = to_gray(cur);
+    // ===== 预识别固定列（固定侧栏/边框）=====
+    // 硬证据（单元测试复现）：左侧 200px 固定侧栏 + 右侧滚动时，位移完全
+    // 检不出（返回 0）。原因是固定侧栏内容"钉"在屏幕位置，菜单项每行不同，
+    // 于是在正确位移 d 处比较 prev[r+d] 与 cur[r]，侧栏区域给出大量**假误差**
+    // （它是侧栏另一行的内容），把真实匹配淹没、RMS 超标被拒。
+    // 做法：先按"同位置几乎完全相同"找出固定列，后续统计与 SSD 全部跳过它们。
+    let mut col_fixed = vec![false; w];
+    {
+        let mut c = 0usize;
+        while c < w {
+            let mut same = 0u32;
+            let mut total = 0u32;
+            let mut r = 0usize;
+            while r < h {
+                total += 1;
+                if prev[r * w + c] == cur[r * w + c] {
+                    same += 1;
+                }
+                r += 8;
+            }
+            col_fixed[c] = total > 0 && same * 100 >= total * 95;
+            c += 1;
+        }
+        // 安全网：固定列占比过高说明是低纹理页面/极小滚动，判定不可信 -> 全部不用
+        let cf = col_fixed.iter().filter(|&&f| f).count();
+        if cf * 100 > w * 60 {
+            for f in col_fixed.iter_mut() {
+                *f = false;
+            }
+        }
+    }
+
     // ===== 采样行选择（两次审查修正的版本）=====
     // 硬证据 1：早期从顶部密集取行，遇吸顶栏(不变)时 9 个采样行 7 个是常数，
     //          纹理不足 → 位移算成 1~5px（真实 37~480）。
@@ -1181,12 +1213,14 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             let mut tex = 0u32;
             let mut c = 0usize;
             while c < w {
-                if gp[base + c] != gc[base + c] {
-                    diff += 1;
-                }
-                // cur 的纹理强度：相邻采样列灰度差
-                if c >= STEP {
-                    tex += (gc[base + c] as i32 - gc[base + c - STEP] as i32).unsigned_abs();
+                if !col_fixed[c] {
+                    if gp[base + c] != gc[base + c] {
+                        diff += 1;
+                    }
+                    // cur 的纹理强度：相邻采样列灰度差
+                    if c >= STEP {
+                        tex += (gc[base + c] as i32 - gc[base + c - STEP] as i32).unsigned_abs();
+                    }
                 }
                 c += STEP;
             }
@@ -1202,12 +1236,13 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     //   于是判定"没有滚动"，整页都截不动（差异率 8.5% 却返回位移 0）。
     //   而真正的滚动行（文字/图片）变化比例通常 20% 以上，
     //   白底文档的文字行也有 ~10-20%，4% 阈值能可靠区分两者。
-    let cols = (w + STEP - 1) / STEP;
+    // 只统计"会滚动的列"，固定列不参与（否则差异率被稀释、阈值失真）
+    let cols = (0..w).step_by(STEP).filter(|&c| !col_fixed[c]).count().max(1);
     let min_diff = (cols * 4 / 100).max(2);
-    let build_cand = |max_r: usize| -> Vec<(u32, usize)> {
+    let build_cand = |max_r: usize, thresh: u32| -> Vec<(u32, usize)> {
         (0..max_r)
             .map(|r| (row_tex[r], r))
-            .filter(|&(_, r)| row_diff[r] >= min_diff as u32 && row_tex[r] > 0)
+            .filter(|&(_, r)| row_diff[r] >= thresh && row_tex[r] > 0)
             .collect()
     };
     // 分级选行：**位置优先保证搜索范围，其次才是纹理质量**。
@@ -1226,6 +1261,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     };
     let mut rows: Vec<usize> = Vec::new();
     let mut tried: Vec<usize> = Vec::new();
+    let mut use_thresh: u32 = min_diff as u32;
     for &max_r in &[
         h.saturating_sub(max_shift).saturating_sub(1).max(1),
         (h / 2).max(1),
@@ -1235,7 +1271,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             continue;
         }
         tried.push(max_r);
-        let mut cand = build_cand(max_r);
+        let mut cand = build_cand(max_r, use_thresh);
         if cand.len() >= 8 {
             // 按**位置升序**取最靠上的 16 行（而不是按纹理强度）。
             // 硬证据（真实浏览器 400px 固定头部）：可滚动的行全在屏幕底部
@@ -1248,13 +1284,43 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
         }
     }
     if rows.is_empty() {
-        // 候选少于 8 行（页面可用纹理极少）：只要有就凑合用
-        let mut cand = build_cand(h);
-        if cand.is_empty() {
-            return 0;
+        // 严格阈值下无候选。要区分两种情况：
+        // ① "广泛的小变化" = 真实滚动，只是内容规律（代码/表格/列表）或滚动量小，
+        //    导致每行变化点数不多 —— 此时应放宽阈值。
+        // ② "局部抖动" = 固定区（吸顶栏/渐变 banner）的渲染抖动，
+        //    只集中在少数行 —— 此时放宽会把固定区当选样行，必须拒绝。
+        // 判据：有变化的行是否遍布画面（>30% 的行）。
+        let any_change = (0..h)
+            .filter(|&r| row_diff[r] > 0 && row_tex[r] > 0)
+            .count();
+        if any_change * 100 > h * 30 {
+            window::log(&format!(
+                "get_offset: 广泛小变化(rows {}/{})，放宽采样阈值重试",
+                any_change, h
+            ));
+            use_thresh = 1;
+            for &max_r in &[
+                h.saturating_sub(max_shift).saturating_sub(1).max(1),
+                (h / 2).max(1),
+                h,
+            ] {
+                let mut cand = build_cand(max_r, use_thresh);
+                if cand.len() >= 8 {
+                    cand.sort_by_key(|&(_, r)| r);
+                    rows = pick_rows(&cand);
+                    break;
+                }
+            }
         }
-        cand.sort_by_key(|&(_, r)| r);
-        rows = pick_rows(&cand);
+        if rows.is_empty() {
+            // 仍然没有：只要有变化就凑合用
+            let mut cand = build_cand(h, 1);
+            if cand.is_empty() {
+                return 0;
+            }
+            cand.sort_by_key(|&(_, r)| r);
+            rows = pick_rows(&cand);
+        }
     }
     let last_row = rows[rows.len() - 1];
     // 限制：采样行 + d 不得越界
@@ -1268,8 +1334,10 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             let row_cur = r * w;
             let mut c = 0usize;
             while c < w {
-                let diff = gp[row_prev + c] as i32 - gc[row_cur + c] as i32;
-                err += (diff * diff) as u64;
+                if !col_fixed[c] {
+                    let diff = gp[row_prev + c] as i32 - gc[row_cur + c] as i32;
+                    err += (diff * diff) as u64;
+                }
                 c += STEP;
             }
         }
@@ -1296,7 +1364,6 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // ===== 可信度检查（微信 show_broken_toast 的等价物）=====
     // 以下三种情况都说明"最佳位移不可信"，必须返回 0（本帧不拼接），
     // 否则会按错误位移追加内容，造成错位/内容丢失且无法自愈。
-    let cols = w.div_ceil(STEP).max(1);
     let samples = (band_h * cols).max(1) as f64;
 
     // ① 匹配质量：平均每样本灰度差的 RMS。真实滚动时同一内容对齐，
@@ -1316,6 +1383,13 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 只有当 limit 是"被画面高度挤小"的时候，贴边界才意味着真实滚动更大。
     // 若 limit == max_shift（画面有足够重叠空间，只是搜索窗口到此为止），
     // 贴边界就可能是真实位移，不能拒。
+    if std::env::var("SC_DIAG").is_ok() {
+        eprintln!(
+            "[diag] rows={} last_row={} limit={} capped={} best_d={} best_err={} err0={} rms={:.2}",
+            rows.len(), last_row, limit, limit < max_shift, best_d, best_err, err0,
+            ((best_err as f64) / ((band_h * (w.div_ceil(STEP).max(1))) as f64).max(1.0)).sqrt()
+        );
+    }
     let limit_capped_by_height = limit < max_shift;
     if limit_capped_by_height && best_d + 2 >= limit {
         return 0;
@@ -1872,6 +1946,42 @@ mod tests {
         let mut b = a.clone();
         b[3] = 200; // 只差 1 个像素
         assert!(!wechat_is_same(&a, &b, 1), "有任何差异都不能判为静止");
+    }
+
+    /// 左侧固定侧栏 + 右侧滚动：这是文档站/管理后台的典型布局，
+    /// 必须能检出右侧内容的滚动位移。
+    #[test]
+    fn fixed_sidebar_still_detects_scroll() {
+        let (w, h, d, side) = (80usize, 200usize, 50usize, 30usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        let page = |r: usize, c: usize| -> u32 { tex(r, c) };
+        // 侧栏：每行相同的纯色（模拟固定菜单），不随 top 变化
+        let side_px = |r: usize, _c: usize| -> u32 {
+            if r % 40 < 20 { 0xFFD8_D8DC } else { 0xFFB0_B4BA }
+        };
+        let frame = |top: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    v.push(if c < side { side_px(r, c) } else { page(top + r, c) });
+                }
+            }
+            v
+        };
+        let prev = frame(0);
+        let cur = frame(d);
+        assert!(!wechat_is_same(&prev, &cur, 4), "右侧滚动了，is_same 必须为 false");
+        assert_eq!(
+            wechat_get_offset(&prev, &cur, w, h, 600), d as i32,
+            "左固定侧栏 + 右滚动 {d}px 必须被检出"
+        );
     }
 
     /// 回归测试：内容已滚出画面时不能算出"假位移"。
