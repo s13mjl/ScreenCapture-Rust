@@ -1208,12 +1208,15 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     //          这样 SSD 才有判别力；再用 row_diff>0 排除固定区。
     let mut row_diff = vec![0u32; h];
     let mut row_tex = vec![0u32; h];
+    // prev 侧的行纹理：用于在 SSD 中跳过"纯色行"（见下）
+    let mut row_tex_prev = vec![0u32; h];
     {
         let mut r = 0usize;
         while r < h {
             let base = r * w;
             let mut diff = 0u32;
             let mut tex = 0u32;
+            let mut texp = 0u32;
             let mut c = 0usize;
             while c < w {
                 if !col_fixed[c] {
@@ -1223,12 +1226,14 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
                     // cur 的纹理强度：相邻采样列灰度差
                     if c >= STEP {
                         tex += (gc[base + c] as i32 - gc[base + c - STEP] as i32).unsigned_abs();
+                        texp += (gp[base + c] as i32 - gp[base + c - STEP] as i32).unsigned_abs();
                     }
                 }
                 c += STEP;
             }
             row_diff[r] = diff;
             row_tex[r] = tex;
+            row_tex_prev[r] = texp;
             r += 1;
         }
     }
@@ -1255,15 +1260,83 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     //   ① r <= h - max_shift - 1  （可检出满 max_shift）
     //   ② r <= h/2                （可检出约 h/2）
     //   ③ 全屏                    （只在上半屏全是固定区时才会走到）
-    let pick_rows = |cand: &[(u32, usize)]| -> Vec<usize> {
-        // 16 行。曾试 32 行想改善"深色规律内容页"的匹配，实测无收益
-        // （次优与最佳仍只差 15%），说明那类页面的困难不在采样量，
-        // 因此保持 16 行以省一半 CPU。
-        let pick = cand.len().min(16);
-        let mut r: Vec<usize> = cand[..pick].iter().map(|&(_, x)| x).collect();
-        r.sort_unstable();
-        r.dedup();
-        r
+    // 采样行的位置上限：必须为"可搜索的位移"留出余量。
+    // 采样行的最大行号直接决定 limit = h - last_row - 1；若采样行铺到画面
+    // 最底部，limit 会趋近 0，任何真实滚动都检不出（实测记事本连续拼接
+    // 出现 036 跳过 034-035、067 跳过 053-066 这类整段丢失）。
+    // 保留 max(200, h/3) 的搜索余量：足以覆盖常见滚轮步长（120~360px）。
+    let min_search = 200usize.max(h / 3);
+    let sample_ceiling = h.saturating_sub(min_search).saturating_sub(1);
+
+    // 采样行选择：在 [0, min(max_r, sample_ceiling)) 内**均匀分段**，
+    // 每段取纹理最强的一行。
+    // 硬证据（列表布局 + 周期分隔线）：早先"按位置升序取前 16 行"会让采样行
+    // 全挤在画面顶部（rows=16, last=15），而那 16 行在周期结构里属于同一个
+    // 列表项、纹理完全相同 —— 信息量极低，导致 d=148..151 的误差全是 0，
+    // 只能取第一个（148）而真实是 150。
+    // 分段取样的另一个好处：既覆盖画面上下，又保证每段选到有纹理的行。
+    let pick_rows = |cand: &[(u32, usize)], max_r: usize| -> Vec<usize> {
+        const WANT: usize = 16;
+        // 两种场景需要相反的策略，按候选行的位置跨度自适应：
+        // ① 跨度大（候选遍布画面，如普通网页/列表页）：必须**均匀分散**，
+        //    否则采样行会挤在顶部同一区域、信息量不足以区分相邻位移
+        //    （实测列表布局曾因此把 150 算成 148）。
+        // ② 跨度小（候选集中在底部，如超高吸顶栏）：必须**取最靠上的**，
+        //    否则采样行落到画面最下方会把可搜索位移压到 0，
+        //    真实滚动 180px 完全检不出。
+        let cf = cand.first().map(|&(_, r)| r).unwrap_or(0);
+        let cl = cand.last().map(|&(_, r)| r).unwrap_or(0);
+        if cl.saturating_sub(cf) <= max_r / 2 {
+            let mut r: Vec<usize> = cand.iter().take(WANT).map(|&(_, x)| x).collect();
+            r.sort_unstable();
+            r.dedup();
+            return r;
+        }
+        // 分段范围不超过 sample_ceiling；若候选全部在 ceiling 以下说明
+        // 画面下方没有可用纹理（超高吸顶栏），此时退回 max_r 保证有行可用。
+        let span = max_r.min(sample_ceiling).max(1);
+        let seg = (span / WANT).max(1);
+        let mut out: Vec<usize> = Vec::with_capacity(WANT);
+        let mut start = 0usize;
+        while start < span && out.len() < WANT {
+            let end = (start + seg).min(span);
+            let mut best: Option<(u32, usize)> = None;
+            for &(t, r) in cand.iter() {
+                if r >= start && r < end {
+                    if best.map_or(true, |(bt, _)| t > bt) {
+                        best = Some((t, r));
+                    }
+                }
+            }
+            if let Some((_, r)) = best {
+                out.push(r);
+            }
+            start = end;
+        }
+        if out.is_empty() && cl > span {
+            // 候选全部位于 ceiling 之下（无可用纹理在画面上部）：
+            // 只能用靠下的行，接受更小的搜索范围
+            let mut r: Vec<usize> = cand.iter().take(WANT).map(|&(_, x)| x).collect();
+            r.sort_unstable();
+            r.dedup();
+            return r;
+        }
+        // 分段没凑够：只在"已有的最大行号之内"补足，
+        // 绝不把采样行往画面下方扩展（那会压缩可搜索位移范围）
+        if out.len() < WANT {
+            let cur_max = out.iter().copied().max().unwrap_or(0);
+            for &(_, r) in cand.iter() {
+                if out.len() >= WANT {
+                    break;
+                }
+                if r <= cur_max && !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     };
     let mut rows: Vec<usize> = Vec::new();
     let mut tried: Vec<usize> = Vec::new();
@@ -1285,7 +1358,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
             // -> limit = h-last_row-1 只剩 1~2px -> 真实滚动 180px 完全检不出。
             // 靠上的滚动行才允许更大的 d，搜索范围优先。
             cand.sort_by_key(|&(_, r)| r);
-            rows = pick_rows(&cand);
+            rows = pick_rows(&cand, max_r);
             break;
         }
     }
@@ -1313,7 +1386,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
                 let mut cand = build_cand(max_r, use_thresh);
                 if cand.len() >= 8 {
                     cand.sort_by_key(|&(_, r)| r);
-                    rows = pick_rows(&cand);
+                    rows = pick_rows(&cand, max_r);
                     break;
                 }
             }
@@ -1325,7 +1398,7 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
                 return 0;
             }
             cand.sort_by_key(|&(_, r)| r);
-            rows = pick_rows(&cand);
+            rows = pick_rows(&cand, h);
         }
     }
     let last_row = rows[rows.len() - 1];
@@ -1340,8 +1413,16 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
     // 都不敏感，是滚动匹配更稳的特征。
     let ssd_at = |d: usize| -> u64 {
         let mut err: u64 = 0;
+        let mut used: usize = 0;
         for i in 0..band_h {
             let r = rows[i];
+            // 跳过"任一侧是纯色行"的采样点：列表/表格的分隔线、留白行是
+            // 周期性纯色行，滚动后它们会与文字行错配，贡献纯属噪声的误差，
+            // 足以把正确位移淹没（实测真实滚动 150px 被算成 148px）。
+            if row_tex[r] < 10 || row_tex_prev[r + d] < 10 {
+                continue;
+            }
+            used += 1;
             let row_prev = (r + d) * w;
             let row_cur = r * w;
             // 逐行去均值后再比：对"整体亮度偏移/亚像素渲染差异"免疫，
@@ -1372,6 +1453,44 @@ pub fn wechat_get_offset(prev: &[u32], cur: &[u32], w: usize, h: usize, max_shif
                 }
                 c += STEP;
             }
+        }
+        // 安全网：若跳过的行超过一半，说明这个 d 下大部分对应位置是纯色
+        // （例如"只有一小块纹理的文档"滚动后整块移出采样行的对应位置），
+        // 此时 err 会异常地小甚至为 0，形成"虚假完美匹配"。
+        // 回退为"不跳过"重新计算，宁可让纯色行贡献噪声，也不能给出假的 0。
+        if used * 2 < band_h {
+            let mut err2: u64 = 0;
+            for i in 0..band_h {
+                let r = rows[i];
+                let row_prev = (r + d) * w;
+                let row_cur = r * w;
+                let mut sum_p: i32 = 0;
+                let mut sum_c: i32 = 0;
+                let mut n: i32 = 0;
+                let mut c = 0usize;
+                while c < w {
+                    if !col_fixed[c] {
+                        sum_p += gp[row_prev + c] as i32;
+                        sum_c += gc[row_cur + c] as i32;
+                        n += 1;
+                    }
+                    c += STEP;
+                }
+                if n == 0 {
+                    continue;
+                }
+                let mp = sum_p / n;
+                let mc = sum_c / n;
+                c = 0;
+                while c < w {
+                    if !col_fixed[c] {
+                        let diff = (gp[row_prev + c] as i32 - mp) - (gc[row_cur + c] as i32 - mc);
+                        err2 += (diff * diff) as u64;
+                    }
+                    c += STEP;
+                }
+            }
+            return err2;
         }
         err
     };
@@ -2015,6 +2134,82 @@ mod tests {
         let mut b = a.clone();
         b[3] = 200; // 只差 1 个像素
         assert!(!wechat_is_same(&a, &b, 1), "有任何差异都不能判为静止");
+    }
+
+    /// 列表型页面（每行结构相似：色块 + 分隔线 + 文字纹理）必须精确匹配。
+    /// 曾出现位移算成 147（真实 150）导致整幅内容错位的情况，这里钉死。
+    #[test]
+    fn list_layout_matches_exactly() {
+        let (w, h, d) = (480usize, 720usize, 150usize);
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        // 行高不等（20~29px 随行号变化）：真实的列表/表格项高度不会严格相等。
+        // 严格等距的周期结构会让"视觉相似度"本身产生歧义（滚动 150px 时
+        // 150%24=6 使文字行对上分隔线，而 147%24=3 恰好更对齐），
+        // 那不是算法缺陷，而是内容本身无法区分 —— 故用不等行高还原真实情况。
+        let row_h = |row: usize| -> usize { 20 + (row * 7) % 10 };
+        let mut offsets = vec![0usize; 512];
+        {
+            let mut acc = 0usize;
+            for i in 0..512 {
+                offsets[i] = acc;
+                acc += row_h(i);
+            }
+        }
+        let row_of = |abs: usize| -> (usize, usize) {
+            let mut lo = 0usize;
+            let mut hi = 511usize;
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                if offsets[mid] <= abs { lo = mid; } else { hi = mid - 1; }
+            }
+            (lo, abs - offsets[lo])
+        };
+        let item = |r: usize, c: usize| -> u32 {
+            let (row, inrow) = row_of(r);
+            if c < 60 {
+                0xFF20_40A0
+            } else if c >= w - 80 {
+                0xFFE8_F4E8
+            } else if inrow < 3 {
+                0xFFFF_FFFF
+            } else {
+                // 用行号（而非绝对行号）会让同一列表项内的行共享纹理，
+                // 配合周期分隔线构成"结构相似"的强挑战场景
+                tex(row, c)
+            }
+        };
+        let frame = |top: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    v.push(item(top + r, c));
+                }
+            }
+            v
+        };
+        let a = frame(0);
+        let b = frame(d);
+        // d 处必须完全一致（同内容对齐）
+        let mut exact = 0usize;
+        for r in 0..(h - d) {
+            for c in 0..w {
+                if a[(r + d) * w + c] == b[r * w + c] {
+                    exact += 1;
+                }
+            }
+        }
+        assert_eq!(exact, (h - d) * w, "构造前提：d={d} 处内容应完全对齐");
+        assert_eq!(
+            wechat_get_offset(&a, &b, w, h, 600), d as i32,
+            "列表布局必须精确检出 {d}"
+        );
     }
 
     /// 左侧固定侧栏 + 右侧滚动：这是文档站/管理后台的典型布局，

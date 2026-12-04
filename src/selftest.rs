@@ -560,6 +560,60 @@ pub fn longcap_e2e(dir: &str) {
         ));
     }
 
+    // 场景K：列表型页面（每行结构相似：序号 + 标题 + 副标题 + 数值），
+    // 这是电商列表/搜索结果/表格的典型形态 —— 结构相似但内容不同。
+    // 用来检验"匹配唯一性检查"是否过严（会不会把这类真实页面误拒）。
+    {
+        let dd = 150usize;
+        let tex = |r: usize, c: usize| -> u32 {
+            let mut x = (r as u32).wrapping_mul(0x9E37_79B1)
+                ^ (c as u32).wrapping_mul(0x85EB_CA77);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2545_F491);
+            x ^= x >> 13;
+            0xFF00_0000 | (x & 0x00FF_FFFF)
+        };
+        // 每行：左 60px 序号块、中间标题区、右 80px 数值块，行高固定 24px
+        // 注意：行内位置必须用"页面绝对行号"，不能用屏幕行号 ——
+        // 用屏幕行号会把分隔线钉死在屏幕上（不随内容滚动），
+        // 那样测的就不是真实滚动，会得出错误结论。
+        let item = |r: usize, c: usize| -> u32 {
+            let row = r / 24;
+            let inrow = r % 24;
+            if c < 60 {
+                0xFF20_40A0 // 序号块底色
+            } else if c >= W - 80 {
+                0xFFE8_F4E8 // 数值块底色
+            } else if inrow < 3 {
+                0xFFFF_FFFF // 行间分隔线
+            } else {
+                // 标题区：随行号变化的类文字纹理
+                tex(row, c)
+            }
+        };
+        let fr = |top: usize| -> Vec<u32> {
+            (0..H)
+                .flat_map(|r| (0..W).map(move |c| item(top + r, c)).collect::<Vec<_>>())
+                .collect()
+        };
+        let a = fr(0);
+        let b = fr(dd);
+        let got = crate::longcap::wechat_get_offset(&a, &b, W, H, 600);
+        let mut res = vec![0u32; W * CAP];
+        res[..W * H].copy_from_slice(&a);
+        let added = stitch_frame(&a, &b, W, H, &mut res, W, H, 600);
+        let mut mm = 0usize;
+        for r in 0..(H + added).min(H + dd) {
+            for c in 0..W {
+                if res[r * W + c] != item(r, c) { mm += 1; }
+            }
+        }
+        extra_report.push_str(&format!(
+            "K 列表型页面(每行结构相似)+滚动150: 位移={got}(期望{dd}) 追加={added} 不匹配={mm}
+"
+        ));
+    }
+
     // 场景E：重复纹理（每行完全相同，位移不可判定；只要求不崩、不追加垃圾）
     {
         let flat = vec![0xFF00_8080u32; W * H];
@@ -627,7 +681,11 @@ pub fn longcap_live(dir: &str) {
     let x = origin.x;
     let y = origin.y;
     let w = (client.right - client.left).max(100);
-    let hgt = (client.bottom - client.top).max(100);
+    // 抓取高度避开窗口底部约 34px：记事本/浏览器等应用底部常有状态栏
+    // （固定的 UI），若把它包含在抓取区内，追加区就会被状态栏占据，
+    // 顶掉本该追加的页面内容 —— 表现为长图里每段之间夹一条状态栏、内容跳行。
+    // 真实用户框选时会自然避开这类固定 UI，这里与之对齐。
+    let hgt = ((client.bottom - client.top) - 34).max(100);
     report.push_str(&format!("窗口 {:?}: 客户区 ({x},{y}) {w}x{hgt}
 ", title));
 
@@ -765,7 +823,9 @@ pub fn longcap_live(dir: &str) {
                 let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            // 等平滑滚动动画彻底结束再取基准帧（否则首帧位置漂移，
+            // 第一轮位移会被算错，表现为长图开头整段缺失）
+            std::thread::sleep(std::time::Duration::from_millis(1200));
         }
         let cap = 8192usize;
         let mut acc = vec![0u32; wu * cap];
