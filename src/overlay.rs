@@ -1669,8 +1669,9 @@ impl Handler for Overlay {
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
-                    self.save_to_clipboard();
-                    LRESULT(0)
+                    // 复制到剪贴板已改为只由"双击右键"触发；
+                    // 左键双击不再有任何特殊行为（保持默认处理）。
+                    DefWindowProcW(hwnd, msg, wp, lp)
                 }
                 WM_RBUTTONDOWN => {
                     // 右键既要支持"单击退出"又要支持"双击复制到剪贴板"，
