@@ -218,11 +218,24 @@ impl Canvas {
 
     pub fn on_mouse_drag(&mut self, x: f32, y: f32, shift: bool) {
         if self.erasing {
-            self.erase_shapes_at(x, y);
+            // 笔画橡皮擦：删到了图形就立刻重绘，做到"划到哪里哪里就消失"
+            if self.erase_shapes_at(x, y) {
+                self.repaint_all();
+            }
             return;
         }
+        let mut is_pixel_erasing = false;
         if let Some(c) = self.cur.as_mut() {
             c.mouse_drag(x, y, shift);
+            is_pixel_erasing = c.kind == Kind::EraserLine;
+        }
+        // 普通橡皮擦：把当前路径**即时**擦到画布层，而不是等松手才生效
+        if is_pixel_erasing {
+            // 先取得图形层接口（&mut self），再借用 cur 绘制，避免借用冲突
+            let g = self.board_graphics();
+            if let Some(c) = self.cur.as_ref() {
+                c.paint(&g);
+            }
         }
     }
 

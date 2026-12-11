@@ -340,10 +340,10 @@ impl Shape {
                 g.set_source_copy(true);
                 g.fill_path(0x0000_0000, &wide);
                 g.set_source_copy(false);
-            } else {
-                let wide = p.widened(self.stroke);
-                g.fill_path(gfx::argb(120, 220, 80, 0), &wide);
             }
+            // 拖动中（非 READY）不画任何东西：擦除已经在拖动时**即时**写入
+            // 画布层了（见 Canvas::on_mouse_drag）。若这里再画半透明预览色，
+            // 会在屏幕上留下一层绿色，看起来像没擦干净。
             return;
         }
         let pen = Pen::new(self.color, self.stroke).round();
