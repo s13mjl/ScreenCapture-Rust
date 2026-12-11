@@ -264,10 +264,23 @@ impl Canvas {
         }
         // 普通橡皮擦：把当前路径**即时**擦到画布层，而不是等松手才生效
         if is_pixel_erasing {
-            // 先取得图形层接口（&mut self），再借用 cur 绘制，避免借用冲突
+            // 关键：拖动中的 cur 状态是 ST_TEMP，而 paint_line 只在
+            // ST_READY 时才真正执行"擦除"，否则什么都不画 —— 之前正是
+            // 因为没处理这一点，橡皮擦看上去要等松手才生效。
+            // 这里临时切到 ST_READY 擦一次，再恢复原状态。
+            let saved = if let Some(c) = self.cur.as_mut() {
+                let st = c.state;
+                c.state = ST_READY;
+                Some(st)
+            } else {
+                None
+            };
             let g = self.board_graphics();
             if let Some(c) = self.cur.as_ref() {
                 c.paint(&g);
+            }
+            if let (Some(st), Some(c)) = (saved, self.cur.as_mut()) {
+                c.state = st;
             }
         }
     }
@@ -597,6 +610,26 @@ mod tests {
 
         assert_eq!(c.shapes.len(), 1, "只应删掉被碰到的那个");
         assert!(c.shapes[0].bounds().y > 100, "留下的是下面那条");
+    }
+
+    /// 普通橡皮擦必须"划到哪里，哪里就消失" —— 拖动过程中就擦掉画布像素，
+    /// 而不是等松手。
+    #[test]
+    fn pixel_eraser_erases_during_drag() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        let mut line = make_ready_line(); // (20,20)->(120,20)
+        line.state = ST_READY;
+        let _ = c.commit(line); // 画到画布层
+
+        c.erase_object = false; // 普通橡皮擦
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        // 只拖动、不松手
+        c.on_mouse_drag(100.0, 20.0, false);
+
+        let board = c.board.as_ref().expect("画布层应已分配");
+        let px = board.pixels()[20 * 200 + 90];
+        assert_eq!(px & 0xFF00_0000, 0, "拖动经过处应已被擦成透明（无需松手）");
     }
 
     /// 笔画橡皮擦的擦除必须可以撤销（恢复被删的图形）。
