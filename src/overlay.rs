@@ -1111,7 +1111,13 @@ impl Overlay {
             } else {
                 let old = self.cur_bounds();
                 self.canvas.on_mouse_drag(x as f32, y as f32, is_shift_down());
-                let new = self.cur_bounds();
+                let mut new = self.cur_bounds();
+                // 笔画橡皮擦删除图形时 cur 为空，cur_bounds 覆盖不到被删图形，
+                // 必须把画布报告的擦除脏区一起纳入重绘范围，否则屏幕上不刷新。
+                if !self.canvas.erase_dirty.is_empty() {
+                    new = new.union(&self.canvas.erase_dirty);
+                    self.canvas.erase_dirty = crate::geom::Rect::ZERO;
+                }
                 self.invalidate(old.union(&new));
             }
             return;

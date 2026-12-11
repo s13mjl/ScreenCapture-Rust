@@ -37,6 +37,8 @@ pub struct Canvas {
     erase_undo: Vec<(u64, Vec<Shape>)>,
     /// 当前这一次擦除中已删除的图形
     erasing_deleted: Vec<Shape>,
+    /// 本次擦除产生、需要界面重绘的屏幕区域（由 Overlay 取走并 invalidate）
+    pub erase_dirty: Rect,
 }
 
 impl Canvas {
@@ -53,6 +55,7 @@ impl Canvas {
             op_seq: 0,
             erase_undo: Vec::new(),
             erasing_deleted: Vec::new(),
+            erase_dirty: Rect::ZERO,
         }
     }
 
@@ -235,6 +238,7 @@ impl Canvas {
         if kind == Kind::EraserLine && self.erase_object {
             self.erasing = true;
             self.erasing_deleted.clear();
+            self.erase_dirty = Rect::ZERO;
             self.hover = None;
             self.erase_shapes_at(x, y);
             return CanvasAction::None;
@@ -251,10 +255,10 @@ impl Canvas {
 
     pub fn on_mouse_drag(&mut self, x: f32, y: f32, shift: bool) {
         if self.erasing {
-            // 笔画橡皮擦：删到了图形就立刻重绘，做到"划到哪里哪里就消失"
-            if self.erase_shapes_at(x, y) {
-                self.repaint_all();
-            }
+            // 笔画橡皮擦：删到图形时由 erase_shapes_at 内部做**局部**重绘，
+            // 并把脏区记到 erase_dirty 供 Overlay 刷新界面。
+            // 早先这里每次都 repaint_all()，全画面重绘导致明显卡顿。
+            self.erase_shapes_at(x, y);
             return;
         }
         let mut is_pixel_erasing = false;
@@ -382,12 +386,37 @@ impl Canvas {
             return false;
         }
         // 从后往前移除（移除会改变索引），并把副本暂存起来供撤销
+        let mut dirty = Rect::ZERO;
         for &i in hit.iter().rev() {
             let mut sh = self.shapes.remove(i);
+            dirty = dirty.union(&sh.bounds());
             sh.state = ST_READY;
             self.erasing_deleted.push(sh);
         }
+        // 只重绘被删图形所在的区域（全量重绘会让拖动明显卡顿）
+        self.erase_repaint_region(dirty);
+        // 把脏区报给 Overlay，否则屏幕不会刷新、看起来"没擦"
+        self.erase_dirty = self.erase_dirty.union(&dirty);
         true
+    }
+
+    /// 只清除并重绘指定区域的画布内容（其他区域不动）。
+    fn erase_repaint_region(&mut self, r: Rect) {
+        if self.board.is_none() || r.is_empty() {
+            return;
+        }
+        let g = self.board_graphics();
+        g.set_clip(&r);
+        g.set_source_copy(true);
+        g.fill_rectf(0x0000_0000, &r.to_rectf());
+        g.set_source_copy(false);
+        for s in self.shapes.iter() {
+            if s.state == ST_UNDO {
+                continue;
+            }
+            s.paint(&g);
+        }
+        g.reset_clip();
     }
 
 
@@ -630,6 +659,23 @@ mod tests {
         let board = c.board.as_ref().expect("画布层应已分配");
         let px = board.pixels()[20 * 200 + 90];
         assert_eq!(px & 0xFF00_0000, 0, "拖动经过处应已被擦成透明（无需松手）");
+    }
+
+    /// 笔画橡皮擦拖动删除图形时，必须报告脏区（否则界面不会刷新，看着像没擦）。
+    #[test]
+    fn erase_reports_dirty_region() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        let _ = c.commit(line);
+
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_drag(70.0, 20.0, false); // 只拖动，不松手
+
+        assert!(!c.erase_dirty.is_empty(), "擦除后必须报告脏区供界面重绘");
+        assert_eq!(c.shapes.len(), 0, "拖动中图形就应被移除");
     }
 
     /// 笔画橡皮擦的擦除必须可以撤销（恢复被删的图形）。
