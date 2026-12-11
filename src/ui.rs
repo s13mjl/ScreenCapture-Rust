@@ -16,8 +16,9 @@ use crate::win32::window::scale;
 
 // ---------------------------------------------------------------- 图标码位
 
-/// 选择（指针）图标：Segoe MDL2 "TouchPointer"
-pub const IC_SELECT: u32 = 0xe8b0;
+/// 选择图标：取自内置 iconfont.ttf 中确实存在的码位（打勾 = 选中）。
+/// 注意：该字体只有 26 个码位，随便填一个 Segoe 码位会渲染成空白。
+pub const IC_SELECT: u32 = 0xe721;
 pub const IC_RECT: u32 = 0xe8e8;
 pub const IC_ELLIPSE: u32 = 0xe6bc;
 pub const IC_ARROW: u32 = 0xe603;
@@ -471,6 +472,7 @@ pub enum SubKind {
     Line,
     Text,
     Mosaic,
+    Eraser,
 }
 
 impl SubBar {
@@ -586,6 +588,20 @@ impl SubBar {
                 Some((16, 80, 26)),
                 false,
             ),
+            10 => (
+                SubKind::Eraser,
+                vec![ToolItem {
+                    name: "eraserObject",
+                    icon: IC_ERASER,
+                    kind: ItemKind::Check,
+                    state: 0,
+                    checked: true, // 默认就是笔画橡皮擦
+                    enabled: true,
+                    variant: None,
+                }],
+                Some((12, 60, 16)),
+                false,
+            ),
             _ => return None,
         };
         let _ = checked_item;
@@ -682,6 +698,7 @@ impl SubBar {
                     Kind::MosaicLine
                 }
             }
+            SubKind::Eraser => Kind::EraserLine,
             SubKind::Rect => Kind::Rect,
             SubKind::Ellipse => Kind::Ellipse,
             SubKind::Arrow => Kind::Arrow,
@@ -997,4 +1014,36 @@ pub fn tooltip_for(name: &str) -> Rect {
     }
     let p = crate::win32::window::screen_cursor_pos();
     Tooltip::show(text, p.x, p.y)
+}
+
+#[cfg(test)]
+mod icon_probe {
+    use crate::geom::{Rect, RectF};
+    use crate::win32::gdi::Bitmap;
+    use crate::win32::gfx;
+
+    /// 临时诊断：把 iconfont 里未使用的码位渲染成一张 PNG，便于人工挑选"选择"图标。
+    /// 用 SC_ICON_PROBE=路径 环境变量触发。
+    #[test]
+    fn render_icon_candidates() {
+        let Ok(path) = std::env::var("SC_ICON_PROBE") else {
+            return;
+        };
+        gfx::startup();
+        let mut bmp = Bitmap::new(1100, 160);
+        bmp.fill(0xFFFF_FFFF);
+        let g = gfx::Graphics::from_bitmap(&bmp);
+        let f = gfx::icon_font(48.0);
+        let codes: [u32; 10] = [
+            0xE60A, 0xE61D, 0xE62F, 0xE682, 0xE721, 0xE87D, 0xE603, 0xE604, 0xE6EC, 0xE8E8,
+        ];
+        for (i, &c) in codes.iter().enumerate() {
+            let ch = char::from_u32(c).unwrap_or('?');
+            let x = (i as i32) * 108 + 14;
+            let rf = RectF::new(x as f32, 10.0, 80.0, 120.0);
+            g.draw_text(&ch.to_string(), &f, 0xFF00_0000, &rf, 1, 1, true);
+        }
+        drop(g);
+        let _ = crate::win32::gdi::save_png(&path, &bmp, 100);
+    }
 }

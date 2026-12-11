@@ -279,8 +279,15 @@ impl Overlay {
             6 => Some(Kind::Number),
             7 => Some(Kind::Line),
             8 => Some(Kind::Text),
-            9 => self.sub.as_ref().map(|s| s.new_kind()), // 马赛克有子栏
-            10 => Some(Kind::EraserLine),                 // 笔画橡皮擦（无子栏）
+            // 马赛克/橡皮擦都有子栏：从子栏读取当前选项
+            9 | 10 => {
+                let sb = self.sub.as_ref()?;
+                // 橡皮擦子栏里的"笔画橡皮擦"未勾选时不启用擦除
+                if self.state == 10 && !sb.check_state("eraserObject") {
+                    return None;
+                }
+                Some(sb.new_kind())
+            }
             _ => None,
         }
     }
