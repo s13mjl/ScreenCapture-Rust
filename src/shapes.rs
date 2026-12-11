@@ -380,10 +380,14 @@ impl Shape {
             return;
         }
         let font = gfx::text_font(self.stroke, self.bold, self.italic);
+        // 绘制宽度必须留足余量：container.w 是按 GDI 测量出来的，而这里是
+        // 用 GDI+ 渲染，后者通常更宽（尤其斜体/抗锯齿）。若严格按 container 宽
+        // 裁剪（nowrap），末尾几个字符就会被切掉，看起来像"输入的字丢了"。
+        // 左对齐 + 向右放宽不影响排版，只是避免裁剪。
         let r = RectF::new(
             (self.container.x + 7) as f32,
             (self.container.y - 1) as f32,
-            (self.container.w - 7).max(1) as f32,
+            ((self.container.w - 7).max(1) + 200) as f32,
             (self.container.h + 1) as f32,
         );
         g.draw_text(&self.text, &font, self.color, &r, 0, 1, true);

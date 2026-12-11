@@ -182,7 +182,10 @@ impl TextEditor {
         let (tw, th, lines) = measure_gdi(&text, self.font_px, self.bold, self.italic);
         let pad = (3.0 * s).round() as i32 * 2;
         let lh = th.max(1);
-        self.w = ((tw as i32).max((2.0 * s) as i32)) + pad;
+        // 宽度留余量：这里的 tw 是用 GDI 量的，而最终绘制走 GDI+（更宽）。
+        // 不留余量会导致容器偏窄——末尾字符被裁、移动后清背景也不全。
+        let slack = (24.0 * s).round() as i32;
+        self.w = ((tw as i32).max((2.0 * s) as i32)) + pad + slack;
         self.h = lines * lh + pad;
         self.reposition(self.pos);
     }
