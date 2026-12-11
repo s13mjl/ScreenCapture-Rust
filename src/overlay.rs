@@ -613,7 +613,9 @@ impl Overlay {
     }
 
     fn sync_undo_buttons(&mut self) {
-        let has_ready = self.canvas.has_ready();
+        // 撤销按钮的可用性必须把"擦除"也算进去：笔画橡皮擦会把图形移出
+        // shapes，只看图形的话擦完一次撤销按钮就灰了。
+        let has_ready = self.canvas.has_undoable();
         let has_undo = self.canvas.has_undo_item();
         if let Some(b) = self.bar.as_mut() {
             b.set_enabled("undo", has_ready);

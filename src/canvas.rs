@@ -134,6 +134,13 @@ impl Canvas {
         self.rebuild_board();
     }
 
+    /// 是否有可撤销的操作：既包括可见图形，也包括"擦除"记录。
+    /// 笔画橡皮擦会把图形移出 shapes，若只看图形，擦除后撤销按钮会变灰，
+    /// 用户就完全没法撤销擦除了。
+    pub fn has_undoable(&self) -> bool {
+        self.has_ready() || !self.erase_undo.is_empty()
+    }
+
     pub fn has_ready(&self) -> bool {
         self.shapes.iter().any(|s| s.state != ST_UNDO)
     }
@@ -676,6 +683,23 @@ mod tests {
 
         assert!(!c.erase_dirty.is_empty(), "擦除后必须报告脏区供界面重绘");
         assert_eq!(c.shapes.len(), 0, "拖动中图形就应被移除");
+    }
+
+    /// 擦除后撤销按钮必须仍然可用（此时图形已被移出 shapes）。
+    #[test]
+    fn undo_stays_enabled_after_erase() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        let _ = c.commit(line);
+
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+
+        assert_eq!(c.shapes.len(), 0);
+        assert!(c.has_undoable(), "擦除后撤销必须仍可用");
     }
 
     /// 笔画橡皮擦的擦除必须可以撤销（恢复被删的图形）。
