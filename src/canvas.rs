@@ -375,6 +375,11 @@ impl Canvas {
             let act = self.shapes[i].mouse_move(x, y, true);
             if act.hit {
                 self.hover = Some(i);
+                // 选择模式下鼠标压在文本上时是"移动"而不是编辑，
+                // 光标必须相应显示为移动光标（SizeAll）；文本工具下仍是 I 形。
+                if select_mode && self.shapes[i].kind == Kind::Text {
+                    return Some(Cursor::SizeAll);
+                }
                 return act.cursor;
             }
         }
@@ -868,6 +873,23 @@ mod tests {
             }
             CanvasAction::None => panic!("文本工具下点已有文本应打开编辑器"),
         }
+    }
+
+    /// 选择模式下鼠标压在文本上应显示"移动"光标（而不是文本 I 形光标）。
+    #[test]
+    fn text_hover_uses_move_cursor_in_select_mode() {
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        c.shapes.push(ready_text());
+
+        let cur = c.on_mouse_move(60.0, 60.0, true);
+        assert_eq!(
+            cur,
+            Some(crate::win32::window::Cursor::SizeAll),
+            "选择模式文本应显示移动光标"
+        );
+        // 非选择模式（文本工具）仍是 I 形
+        let cur2 = c.on_mouse_move(60.0, 60.0, false);
+        assert!(cur2.is_none(), "非选择模式不做悬停");
     }
 
     /// 回归：选择模式拖动文本后，文本不能消失（曾因 state 停在 ST_MOVING、
