@@ -389,13 +389,18 @@ impl Shape {
         // 用 GDI+ 渲染，后者通常更宽（尤其斜体/抗锯齿）。若严格按 container 宽
         // 裁剪（nowrap），末尾几个字符就会被切掉，看起来像"输入的字丢了"。
         // 左对齐 + 向右放宽不影响排版，只是避免裁剪。
+        // 这四个参数必须与"输入中/拖动中"的自绘（overlay::paint）**逐项一致**：
+        //   偏移 x+pad / y+pad-1、宽 w-pad*2（+余量防裁剪）、高 h-pad*2、
+        //   水平左对齐(0)、垂直顶部对齐(0)、允许换行(false)。
+        // 之前这里是"垂直居中 + 不换行 + 高 h+1"，与自绘不同，
+        // 导致提交瞬间文字在垂直方向跳一下、多行时行距也不同。
         let r = RectF::new(
             (self.container.x + pad) as f32,
             (self.container.y + pad - 1) as f32,
-            ((self.container.w - 7).max(1) + 200) as f32,
-            (self.container.h + 1) as f32,
+            ((self.container.w - pad * 2).max(1) + 200) as f32,
+            ((self.container.h - pad * 2).max(1)) as f32,
         );
-        g.draw_text(&self.text, &font, self.color, &r, 0, 1, true);
+        g.draw_text(&self.text, &font, self.color, &r, 0, 0, false);
     }
 
     pub fn paint_dragger(&self, g: &Graphics) {
