@@ -407,6 +407,9 @@ impl Pin {
         ed.remeasure();
         let r0 = ed.container_rect();
         let text = ed.text();
+        let font_px = ed.font_px;
+        let bold = ed.bold;
+        let italic = ed.italic;
         ed.destroy();
         let (ox, oy) = self.client_origin();
         let sc = self.scale_num.max(0.01);
@@ -420,7 +423,8 @@ impl Pin {
         if text.is_empty() {
             self.canvas.cancel_text(idx);
         } else {
-            self.canvas.finish_text(idx, rect, text);
+            self.canvas
+                .finish_text(idx, rect, text, font_px, bold, italic);
         }
         self.invalidate();
     }

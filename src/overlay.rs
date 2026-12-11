@@ -721,12 +721,16 @@ impl Overlay {
         ed.remeasure();
         let text = ed.text();
         let rect = ed.container_rect();
+        let font_px = ed.font_px;
+        let bold = ed.bold;
+        let italic = ed.italic;
         ed.destroy();
         let shape_idx = self.editor_shape.take();
         if text.is_empty() {
             self.canvas.cancel_text(shape_idx);
         } else {
-            self.canvas.finish_text(shape_idx, rect, text);
+            self.canvas
+                .finish_text(shape_idx, rect, text, font_px, bold, italic);
         }
         self.invalidate(rect.adjusted(-8, -8, 8, 8));
     }

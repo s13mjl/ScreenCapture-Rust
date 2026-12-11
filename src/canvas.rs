@@ -516,12 +516,27 @@ impl Canvas {
     }
 
     /// 更新文本元素并提交
-    pub fn finish_text(&mut self, idx: Option<usize>, container: Rect, text: String) {
+    /// 提交文本。font_px/bold/italic 由编辑器提供 —— 用户可能在编辑时用
+    /// 滚轮改过字号，若不同步回来，提交后的文字会与输入中看起来不一样
+    /// （粗细/大小变化）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_text(
+        &mut self,
+        idx: Option<usize>,
+        container: Rect,
+        text: String,
+        font_px: f32,
+        bold: bool,
+        italic: bool,
+    ) {
         if let Some(i) = idx {
             if i < self.shapes.len() {
                 let mut shape = self.shapes.remove(i);
                 shape.container = container;
                 shape.text = text;
+                shape.stroke = font_px;
+                shape.bold = bold;
+                shape.italic = italic;
                 shape.state = ST_READY;
                 let g = self.board_graphics();
                 shape.paint(&g);
@@ -535,6 +550,9 @@ impl Canvas {
         if let Some(mut c) = self.cur.take() {
             c.container = container;
             c.text = text;
+            c.stroke = font_px;
+            c.bold = bold;
+            c.italic = italic;
             c.state = ST_READY;
             self.commit(c);
         }
