@@ -445,11 +445,15 @@ impl Shape {
                     }
                 }
                 if self.hover == -1 {
+                    // mouse_on_shape 会在"落在图形边框/内部"时把 hover 设为 8
+                    //（整体移动）。但光标必须在这里再取一次 —— 否则 hover 有了、
+                    // 光标却没设置，界面上就看不到"移动"光标。
                     self.mouse_on_shape(x, y);
-                } else if gcursor {
-                    out.cursor = Some(drag_cursor(self.hover));
                 }
                 if self.hover > -1 {
+                    if gcursor {
+                        out.cursor = Some(drag_cursor(self.hover));
+                    }
                     out.hit = true;
                 }
             }
@@ -1100,4 +1104,42 @@ impl Rect {
 /// 文本元素的字体
 pub fn text_shape_font(shape: &Shape) -> Font {
     gfx::text_font(shape.stroke, shape.bold, shape.italic)
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use crate::win32::window::Cursor;
+
+    fn ready_rect() -> Shape {
+        let mut r = Shape::new(Kind::Rect, Style::default());
+        r.mouse_press(20.0, 20.0, false);
+        r.mouse_drag(140.0, 100.0, false);
+        let _ = r.mouse_release();
+        r.state = ST_READY;
+        r
+    }
+
+    /// 选择模式下鼠标落在矩形"内部"必须给出移动光标（SizeAll），
+    /// 而不是只有边框才有反应。
+    #[test]
+    fn rect_interior_shows_move_cursor() {
+        let mut r = ready_rect();
+        let act = r.mouse_move(80.0, 60.0, true); // 正中间
+        assert!(act.hit, "矩形内部应命中");
+        assert_eq!(act.cursor, Some(Cursor::SizeAll), "应给出移动光标");
+    }
+
+    /// 椭圆内部同样给出移动光标。
+    #[test]
+    fn ellipse_interior_shows_move_cursor() {
+        let mut e = Shape::new(Kind::Ellipse, Style::default());
+        e.mouse_press(20.0, 20.0, false);
+        e.mouse_drag(140.0, 100.0, false);
+        let _ = e.mouse_release();
+        e.state = ST_READY;
+        let act = e.mouse_move(80.0, 60.0, true);
+        assert!(act.hit, "椭圆内部应命中");
+        assert_eq!(act.cursor, Some(Cursor::SizeAll), "应给出移动光标");
+    }
 }
