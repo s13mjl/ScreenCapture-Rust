@@ -97,7 +97,16 @@ impl Canvas {
         if undo_erase {
             if let Some((_, deleted)) = self.erase_undo.pop() {
                 for sh in deleted {
-                    self.shapes.push(sh);
+                    // 必须按绘制序号插回**原来的位置**，不能 push 到末尾：
+                    // 绘制顺序 = 列表顺序，若恢复的图形被排到最后，它会盖在
+                    // 后面那些"橡皮擦痕迹"之上，把擦除效果整个抹掉 ——
+                    // 看上去就成了"两次擦除一起被撤回了"。
+                    let pos = self
+                        .shapes
+                        .iter()
+                        .position(|s| s.born > sh.born)
+                        .unwrap_or(self.shapes.len());
+                    self.shapes.insert(pos, sh);
                 }
                 self.rebuild_board();
             }
@@ -679,6 +688,87 @@ mod tests {
         c.on_mouse_release();
 
         assert_eq!(c.shapes.len(), 1, "没碰到线段，不应被擦除");
+    }
+
+    /// 两种橡皮擦混用时，撤销必须是两个独立步骤。
+    #[test]
+    fn mixed_erasers_undo_independently() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        // A：上面的线（会被笔画橡皮擦整块删掉）
+        let mut a = make_ready_line(); // (20,20)-(120,20)
+        a.state = ST_READY;
+        let _ = c.commit(a);
+        // B：下面的线（会被普通橡皮擦擦掉一部分）
+        let mut b = Shape::new(Kind::Line, Style::default());
+        b.mouse_press(20.0, 150.0, false);
+        b.mouse_drag(120.0, 150.0, false);
+        let _ = b.mouse_release();
+        b.state = ST_READY;
+        let _ = c.commit(b);
+
+        // 步骤1：笔画橡皮擦删掉 A
+        c.erase_object = true;
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+        assert_eq!(c.shapes.len(), 1, "A 应被整块删除");
+
+        // 步骤2：普通橡皮擦擦掉 B 的一部分（产生擦痕图形）
+        c.erase_object = false;
+        let _ = c.on_mouse_press(60.0, 150.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_drag(80.0, 150.0, false);
+        c.on_mouse_release();
+        assert_eq!(c.shapes.len(), 2, "应多出一个擦痕图形");
+
+        // 撤销一次：只应撤销"步骤2"（擦痕），A 依然是被擦除的状态
+        c.undo();
+        let visible: Vec<&Shape> = c.shapes.iter().filter(|s| s.state != ST_UNDO).collect();
+        assert_eq!(visible.len(), 1, "应只剩 B，擦痕被撤销");
+        assert!(!visible[0].is_eraser(), "留下的应是 B 而不是擦痕");
+        assert_eq!(c.erase_undo.len(), 1, "笔画擦除的记录必须仍然保留");
+
+        // 再撤销一次：这时才恢复 A
+        c.undo();
+        assert_eq!(c.erase_undo.len(), 0, "笔画擦除记录应被消费");
+        let visible2 = c.shapes.iter().filter(|s| s.state != ST_UNDO).count();
+        assert_eq!(visible2, 2, "A 恢复后应有两个可见图形");
+    }
+
+    /// 相反顺序：先普通橡皮擦、后笔画橡皮擦，撤销同样要分两步。
+    #[test]
+    fn mixed_erasers_undo_independently_reverse_order() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        let mut a = make_ready_line();
+        a.state = ST_READY;
+        let _ = c.commit(a);
+        let mut b = Shape::new(Kind::Line, Style::default());
+        b.mouse_press(20.0, 150.0, false);
+        b.mouse_drag(120.0, 150.0, false);
+        let _ = b.mouse_release();
+        b.state = ST_READY;
+        let _ = c.commit(b);
+
+        // 步骤1：普通橡皮擦擦 B
+        c.erase_object = false;
+        let _ = c.on_mouse_press(60.0, 150.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_drag(80.0, 150.0, false);
+        c.on_mouse_release();
+        // 步骤2：笔画橡皮擦删 A
+        c.erase_object = true;
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+        assert_eq!(c.shapes.len(), 2, "B + 擦痕");
+
+        // 撤销：应先恢复 A（笔画擦除更晚），擦痕保持
+        c.undo();
+        assert_eq!(c.erase_undo.len(), 0, "笔画擦除记录应被消费");
+        let visible = c.shapes.iter().filter(|s| s.state != ST_UNDO).count();
+        assert_eq!(visible, 3, "A 已恢复，B 与擦痕仍在");
+        // 再撤销：撤销擦痕
+        c.undo();
+        let visible2 = c.shapes.iter().filter(|s| s.state != ST_UNDO).count();
+        assert_eq!(visible2, 2, "擦痕被撤销，剩 A 与 B");
     }
 
     /// 笔画橡皮擦不能删除"普通橡皮擦的痕迹"，否则两种橡皮擦混用时，
