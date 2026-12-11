@@ -533,21 +533,15 @@ impl Shape {
                 let nx = span_x / (outer.w / 2.0).max(0.0001);
                 let ny = span_y / (outer.h / 2.0).max(0.0001);
                 if nx * nx + ny * ny <= 1.0 {
-                    let inner = self.rect.adjusted(half, half, -half, -half);
-                    let (ix, iy) = inner.center();
-                    let sx = x - ix;
-                    let sy = y - iy;
-                    let mx = sx / (inner.w / 2.0).max(0.0001);
-                    let my = sy / (inner.h / 2.0).max(0.0001);
-                    if mx * mx + my * my > 1.0 {
-                        self.hover = 8;
-                    }
+                    // 边框与内部都允许整体移动（用户要求：移到椭圆上方
+                    // 也要显示移动光标，而不是只有边框才响应）
+                    self.hover = 8;
                 }
             }
             _ => {
                 let outer = self.rect.adjusted(-half, -half, half, half);
-                let inner = self.rect.adjusted(half, half, -half, -half);
-                if outer.contains(x, y) && !inner.contains(x, y) {
+                // 边框与内部都允许整体移动（同上：移到矩形上方要显示移动光标）
+                if outer.contains(x, y) {
                     self.hover = 8;
                 }
             }

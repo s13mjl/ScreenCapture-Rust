@@ -795,7 +795,7 @@ impl Pin {
         }
 
         if self.state > ST_TOOL {
-            match self.canvas.on_mouse_move(ix, iy) {
+            match self.canvas.on_mouse_move(ix, iy, true) {
                 Some(c) => self.cursor = c,
                 None => {
                     self.cursor = if self.state == 8 {

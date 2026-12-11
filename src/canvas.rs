@@ -27,6 +27,8 @@ pub struct Canvas {
     pub hover: Option<usize>,
     /// 正在用"笔画橡皮擦"拖动中
     erasing: bool,
+    /// 当前是否处于选择模式（只有选择模式才显示端点手柄与移动光标）
+    select_mode: bool,
 }
 
 impl Canvas {
@@ -38,6 +40,7 @@ impl Canvas {
             cur: None,
             hover: None,
             erasing: false,
+            select_mode: false,
         }
     }
 
@@ -264,7 +267,15 @@ impl Canvas {
         self.shapes.len() - 1
     }
 
-    pub fn on_mouse_move(&mut self, x: f32, y: f32) -> Option<Cursor> {
+    pub fn on_mouse_move(&mut self, x: f32, y: f32, select_mode: bool) -> Option<Cursor> {
+        self.select_mode = select_mode;
+        // 非选择模式（选中了线条/矩形等绘制工具）时不做悬停检测：
+        // 鼠标划过已有图形既不显示端点手柄、也不显示移动光标，
+        // 否则用户会误以为当前工具能直接拖动图形。
+        if !select_mode {
+            self.hover = None;
+            return None;
+        }
         for i in (0..self.shapes.len()).rev() {
             if self.shapes[i].state == ST_UNDO {
                 continue;
@@ -372,7 +383,7 @@ impl Canvas {
         if let Some(c) = self.cur.as_ref() {
             c.paint(g);
         }
-        if let Some(idx) = self.hover {
+        if let (true, Some(idx)) = (self.select_mode, self.hover) {
             if let Some(s) = self.shapes.get(idx) {
                 // 二次保护：橡皮擦痕迹即使因为状态残留被设为 hover，
                 // 也绝不绘制端点手柄。

@@ -1158,7 +1158,8 @@ impl Overlay {
             window::apply_cursor(self.cursor);
         } else {
             let old = self.hover_bounds();
-            match self.canvas.on_mouse_move(x as f32, y as f32) {
+            // state 11 = 选择工具：只有它才允许悬停显示端点/移动光标
+            match self.canvas.on_mouse_move(x as f32, y as f32, self.state == 11) {
                 Some(c) => {
                     self.cursor = c;
                     window::apply_cursor(c);
