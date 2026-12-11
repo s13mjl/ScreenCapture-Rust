@@ -149,19 +149,26 @@ impl Canvas {
             }
         }
 
-        // 已有元素
-        for i in (0..self.shapes.len()).rev() {
-            if self.shapes[i].state == ST_UNDO {
-                continue;
-            }
-            let act = self.shapes[i].mouse_press(x, y, shift);
-            if act.hit {
-                if act.remove_from_board {
-                    self.remove_from_board(i);
+        // 已有元素：**只在"没有选中绘制工具"（选择模式）时**才做命中测试。
+        // 硬证据（用户反馈）：选中"线条"工具后，若新线条的起点恰好落在
+        // 已有线条的端点上，会误判成"编辑已有图形"——把该图形从画布取出
+        // 并进入拖拽端点状态，于是拖出一条诡异的直线；松手时若判定无效，
+        // 该图形又被丢弃，直线随之消失。
+        // 现在：有绘制工具时按下一律新建，只有选择模式才移动/编辑已有图形。
+        if new_kind.is_none() {
+            for i in (0..self.shapes.len()).rev() {
+                if self.shapes[i].state == ST_UNDO {
+                    continue;
                 }
-                self.cur = Some(self.shapes.remove(i));
-                self.hover = None;
-                return CanvasAction::None;
+                let act = self.shapes[i].mouse_press(x, y, shift);
+                if act.hit {
+                    if act.remove_from_board {
+                        self.remove_from_board(i);
+                    }
+                    self.cur = Some(self.shapes.remove(i));
+                    self.hover = None;
+                    return CanvasAction::None;
+                }
             }
         }
 
@@ -349,5 +356,56 @@ impl Canvas {
         }
         let block = (18.0 * scale()).round() as i32;
         gfx::build_blocks(&snap, block.max(2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shapes::ST_TEMP;
+
+    fn make_ready_line() -> Shape {
+        let mut line = Shape::new(Kind::Line, Style::default());
+        line.mouse_press(20.0, 20.0, false);
+        line.mouse_drag(120.0, 20.0, false);
+        let _ = line.mouse_release();
+        line.state = ST_READY;
+        line
+    }
+
+    /// 回归：选中绘制工具时，按在已有图形的端点上不能"抢走"该图形。
+    /// 用户实测：画第二条线的起点落在第一条线起点上时，会误进入编辑状态、
+    /// 拖出一条诡异直线，松手后消失。
+    #[test]
+    fn drawing_tool_does_not_steal_existing_shape() {
+        // Bitmap 构造不依赖窗口，这里只用到尺寸
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        let mut line = make_ready_line();
+        // 模拟鼠标悬停在该线条的起点拖拽点上
+        line.hover = 0;
+        c.shapes.push(line);
+
+        let _ = c.on_mouse_press(21.0, 20.0, false, Some(Kind::Line), Style::default());
+
+        // 已有图形必须留在列表里，而不是被取走
+        assert_eq!(c.shapes.len(), 1, "绘制工具下不应取走已有图形");
+        assert!(c.cur.is_some(), "应当新建了一个线条");
+        // 新建的图形处于"临时/进行中"状态，且起点就是按下点
+        let cur = c.cur.as_ref().unwrap();
+        assert_eq!(cur.kind, Kind::Line);
+        assert!(cur.state == ST_TEMP || cur.state > ST_READY, "新图形应是进行中状态");
+    }
+
+    /// 选择模式（无绘制工具）下仍应能命中并取出已有图形用于移动/编辑。
+    #[test]
+    fn select_mode_still_grabs_existing_shape() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        let mut line = make_ready_line();
+        line.hover = 0;
+        c.shapes.push(line);
+
+        let _ = c.on_mouse_press(21.0, 20.0, false, None, Style::default());
+        assert_eq!(c.shapes.len(), 0, "选择模式应取出已有图形");
+        assert!(c.cur.is_some());
     }
 }
