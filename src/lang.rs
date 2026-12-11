@@ -19,7 +19,7 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "text" => "文本",
             "mosaic" => "马赛克",
             "select" => "选择",
-            "eraser" => "普通橡皮擦",
+            "eraser" => "橡皮擦",
             "eraserObject" => "笔画橡皮擦",
             "undo" => "撤销",
             "redo" => "重做",
