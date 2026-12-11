@@ -684,6 +684,22 @@ impl Overlay {
         // 取样局部颜色作为抠色键
         let local = Point::new(pos.x, pos.y);
         let sample = self.sample_color(local.x + 20, local.y + 10);
+        // 新建文本时先在画布上放一个文本图形：编辑期间它就在画布层里，
+        // 与提交后走同一条渲染/合成路径，不会出现字形或宽度的细微差异。
+        let shape = match shape {
+            Some(i) => Some(i),
+            None => {
+                let mut tmp = crate::shapes::Shape::new(Kind::Text, crate::shapes::Style::default());
+                tmp.container = crate::geom::Rect::new(pos.x, pos.y, 20, 20);
+                tmp.text = text.clone();
+                tmp.color = color;
+                tmp.stroke = font_px;
+                tmp.bold = bold;
+                tmp.italic = italic;
+                tmp.state = crate::shapes::ST_READY;
+                Some(self.canvas.push_shape(tmp))
+            }
+        };
         match TextEditor::open(
             self.hwnd,
             pos,
@@ -697,6 +713,12 @@ impl Overlay {
             Some(mut ed) => {
                 ed.remeasure();
                 let r = ed.container_rect();
+                // 打开编辑器后立刻把内容同步到画布图形：编辑已有的文本时，
+                // 它的像素在按下那一刻已被清掉，不重绘会"消失"。
+                if let Some(idx) = shape {
+                    let (t, fp, b, it) = (ed.text(), ed.font_px, ed.bold, ed.italic);
+                    self.canvas.update_text_shape(idx, r, t, fp, b, it);
+                }
                 self.editor = Some(ed);
                 self.editor_shape = shape;
                 self.invalidate(r.adjusted(-4, -4, 4, 4));
@@ -728,6 +750,10 @@ impl Overlay {
         let shape_idx = self.editor_shape.take();
         if text.is_empty() {
             self.canvas.cancel_text(shape_idx);
+        } else if let Some(i) = shape_idx {
+            // 文本在编辑期间就已经是画布上的图形，这里只需同步最终内容，
+            // 不要再 commit 一次（那会重复入栈并打乱索引）。
+            self.canvas.update_text_shape(i, rect, text, font_px, bold, italic);
         } else {
             self.canvas
                 .finish_text(shape_idx, rect, text, font_px, bold, italic);
@@ -835,26 +861,8 @@ impl Overlay {
                 let r = ed.container_rect();
                 let s = self.scale_s;
                 let pad = (3.0 * s).round() as i32;
-                let content = ed.text();
-                if !content.is_empty() {
-                    // 关键：不再手写一份绘制参数，而是构造一个临时的文本图形，
-                    // 直接调用 **提交后用的同一个 Shape::paint**。
-                    // 之前三轮都在"让两套绘制参数对齐"，但参数太多（偏移/尺寸/
-                    // 字号/对齐/换行/抗锯齿），每轮都会漏一两项，导致提交前后
-                    // 始终有细微的位置与粗细差异。共用同一份代码可以从根上消除差异。
-                    let mut tmp = crate::shapes::Shape::new(
-                        crate::shapes::Kind::Text,
-                        crate::shapes::Style::default(),
-                    );
-                    tmp.text = content;
-                    tmp.container = r;
-                    tmp.stroke = ed.font_px;
-                    tmp.bold = ed.bold;
-                    tmp.italic = ed.italic;
-                    tmp.color = ed.color;
-                    tmp.state = crate::shapes::ST_READY;
-                    tmp.paint(&g);
-                }
+                // 文本内容本身不再在此处绘制 —— 它已经是画布上的真实图形，
+                // 由 canvas.paint 统一渲染（与提交后完全一致）。这里只画光标。
                 // 插入符：常亮竖线（位置取 EDIT 的 caret）
                 let cp = ed.caret_pos().unwrap_or(crate::geom::Point::new(0, 0));
                 let cx = r.x + pad + cp.x;
@@ -1823,13 +1831,22 @@ impl Handler for Overlay {
                 }
                 textedit::WM_APP_TEXT_RESIZE => {
                     if lp.0 == 1 {
-                        // 文本变化 → 重新测量
+                        // 文本变化 → 重新测量，并把内容同步到画布上的文本图形
+                        // （它已经参与正常渲染，所以显示效果与提交后完全一致）
+                        let mut grown = crate::geom::Rect::ZERO;
                         if let Some(ed) = self.editor.as_mut() {
                             let old = ed.container_rect();
                             ed.remeasure();
                             let new = ed.container_rect();
-                            self.invalidate(old.union(&new).adjusted(-4, -4, 4, 4));
+                            grown = old.union(&new);
+                            if let Some(idx) = self.editor_shape {
+                                let (c, t) = (new, ed.text());
+                                let (fp, b, it) = (ed.font_px, ed.bold, ed.italic);
+                                self.canvas.update_text_shape(idx, c, t, fp, b, it);
+                            }
                         }
+                        self.invalidate(grown.adjusted(-4, -4, 4, 4));
+                        self.invalidate_all();
                     } else {
                         let delta = wp.0 as i16 as i32;
                         if let Some(ed) = self.editor.as_mut() {

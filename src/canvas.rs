@@ -242,7 +242,8 @@ impl Canvas {
 
         // 新建
         if new_kind == Some(Kind::Text) {
-            self.cur = Some(Shape::new(Kind::Text, style));
+            // 不再创建 cur：文本图形由 open_text_editor 直接放进画布，
+            // 编辑期间就以真实图形的身份参与渲染（与提交后完全同路径）。
             return CanvasAction::OpenText {
                 shape: None,
                 pos: Point::new(x as i32 - 10, y as i32 - 10),
@@ -579,6 +580,34 @@ impl Canvas {
     }
 
     /// 取消正在编辑的文本
+    /// 编辑期间实时更新文本图形。
+    /// 关键：文本在编辑期间就是画布上的一个**真实图形**，走的是与提交后
+    /// 完全相同的绘制与合成路径（画到透明画布层 → 合成到屏幕），
+    /// 因此不会出现"输入中"与"提交后"的字形/宽度/粗细差异。
+    pub fn update_text_shape(
+        &mut self,
+        idx: usize,
+        container: Rect,
+        text: String,
+        font_px: f32,
+        bold: bool,
+        italic: bool,
+    ) {
+        if idx >= self.shapes.len() {
+            return;
+        }
+        {
+            let s = &mut self.shapes[idx];
+            s.container = container;
+            s.text = text;
+            s.stroke = font_px;
+            s.bold = bold;
+            s.italic = italic;
+            s.state = ST_READY;
+        }
+        self.rebuild_board();
+    }
+
     pub fn cancel_text(&mut self, idx: Option<usize>) {
         if let Some(i) = idx {
             if i < self.shapes.len() {
