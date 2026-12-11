@@ -16,6 +16,8 @@ use crate::win32::window::scale;
 
 // ---------------------------------------------------------------- 图标码位
 
+/// 选择（指针）图标：Segoe MDL2 "TouchPointer"
+pub const IC_SELECT: u32 = 0xe8b0;
 pub const IC_RECT: u32 = 0xe8e8;
 pub const IC_ELLIPSE: u32 = 0xe6bc;
 pub const IC_ARROW: u32 = 0xe603;
@@ -109,6 +111,9 @@ impl ToolItem {
 
 fn default_tools() -> Vec<ToolItem> {
     vec![
+        // 选择工具（state 11）：切到选择模式后才能拖动/编辑已有笔画。
+        // variant 只是占位，该状态不会新建任何图形。
+        ToolItem::check("select", IC_SELECT, 11, Kind::Line),
         ToolItem::check("rect", IC_RECT, 3, Kind::Rect),
         ToolItem::check("ellipse", IC_ELLIPSE, 4, Kind::Ellipse),
         ToolItem::check("arrow", IC_ARROW, 5, Kind::Arrow),
@@ -128,6 +133,7 @@ fn default_tools() -> Vec<ToolItem> {
 
 fn named_tool(name: &str) -> Option<ToolItem> {
     Some(match name {
+        "select" => ToolItem::check("select", IC_SELECT, 11, Kind::Line),
         "rect" => ToolItem::check("rect", IC_RECT, 3, Kind::Rect),
         "ellipse" => ToolItem::check("ellipse", IC_ELLIPSE, 4, Kind::Ellipse),
         "arrow" => ToolItem::check("arrow", IC_ARROW, 5, Kind::Arrow),
@@ -171,8 +177,10 @@ impl MainBar {
         let mut splitters = Vec::new();
         if tools.is_empty() {
             items = default_tools();
-            splitters.push(8);
-            splitters.push(10);
+            // 分割线位置：绘图工具组 | undo/redo | 其余动作。
+            // 新增了"选择"工具后所有索引后移 1，这里同步调整（9/11）。
+            splitters.push(9);
+            splitters.push(11);
         } else {
             let mut count = 0i32;
             for raw in tools {
@@ -183,6 +191,13 @@ impl MainBar {
                 if let Some(it) = named_tool(raw.trim()) {
                     items.push(it);
                     count += 1;
+                }
+            }
+            // 老配置里可能没有 "select"，自动补到最前，保证"选择模式"始终可达
+            if !items.iter().any(|i| i.name == "select") {
+                items.insert(0, ToolItem::check("select", IC_SELECT, 11, Kind::Line));
+                for sp in splitters.iter_mut() {
+                    *sp += 1;
                 }
             }
         }

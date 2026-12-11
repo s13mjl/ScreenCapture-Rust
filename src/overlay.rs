@@ -570,10 +570,10 @@ impl Overlay {
                     return;
                 }
                 self.state = item.state;
-                self.cursor = if item.state == 8 {
-                    Cursor::IBeam
-                } else {
-                    Cursor::Cross
+                self.cursor = match item.state {
+                    8 => Cursor::IBeam,   // 文本
+                    11 => Cursor::Arrow,  // 选择模式：指针，提示"可点选已有笔画"
+                    _ => Cursor::Cross,
                 };
                 let bar_ref = self.bar.as_ref().unwrap();
                 let center = bar_ref.item_center_x(idx, Point::new(0, 0)) - bar_ref.x;
