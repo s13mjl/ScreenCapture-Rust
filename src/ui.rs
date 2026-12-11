@@ -121,7 +121,7 @@ fn default_tools() -> Vec<ToolItem> {
         ToolItem::check("line", IC_LINE, 7, Kind::Line),
         ToolItem::check("text", IC_TEXT, 8, Kind::Text),
         ToolItem::check("mosaic", IC_MOSAIC, 9, Kind::MosaicRect),
-        ToolItem::check("eraser", IC_ERASER, 10, Kind::EraserRect),
+        ToolItem::check("eraser", IC_ERASER, 10, Kind::EraserLine),
         ToolItem::action("undo", IC_UNDO),
         ToolItem::action("redo", IC_REDO),
         ToolItem::action("pin", IC_PIN),
@@ -141,7 +141,7 @@ fn named_tool(name: &str) -> Option<ToolItem> {
         "line" => ToolItem::check("line", IC_LINE, 7, Kind::Line),
         "text" => ToolItem::check("text", IC_TEXT, 8, Kind::Text),
         "mosaic" => ToolItem::check("mosaic", IC_MOSAIC, 9, Kind::MosaicRect),
-        "eraser" => ToolItem::check("eraser", IC_ERASER, 10, Kind::EraserRect),
+        "eraser" => ToolItem::check("eraser", IC_ERASER, 10, Kind::EraserLine),
         "undo" => ToolItem::action("undo", IC_UNDO),
         "redo" => ToolItem::action("redo", IC_REDO),
         "pin" => ToolItem::action("pin", IC_PIN),
@@ -471,7 +471,6 @@ pub enum SubKind {
     Line,
     Text,
     Mosaic,
-    Eraser,
 }
 
 impl SubBar {
@@ -587,20 +586,6 @@ impl SubBar {
                 Some((16, 80, 26)),
                 false,
             ),
-            10 => (
-                SubKind::Eraser,
-                vec![ToolItem {
-                    name: "eraserFill",
-                    icon: IC_FILL,
-                    kind: ItemKind::Check,
-                    state: 0,
-                    checked: false,
-                    enabled: true,
-                    variant: None,
-                }],
-                Some((12, 60, 16)),
-                false,
-            ),
             _ => return None,
         };
         let _ = checked_item;
@@ -695,13 +680,6 @@ impl SubBar {
                     Kind::MosaicRect
                 } else {
                     Kind::MosaicLine
-                }
-            }
-            SubKind::Eraser => {
-                if self.check_state("eraserFill") {
-                    Kind::EraserRect
-                } else {
-                    Kind::EraserLine
                 }
             }
             SubKind::Rect => Kind::Rect,

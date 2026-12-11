@@ -25,6 +25,8 @@ pub struct Canvas {
     pub shapes: Vec<Shape>,
     pub cur: Option<Shape>,
     pub hover: Option<usize>,
+    /// 正在用"笔画橡皮擦"拖动中
+    erasing: bool,
 }
 
 impl Canvas {
@@ -35,6 +37,7 @@ impl Canvas {
             shapes: Vec::new(),
             cur: None,
             hover: None,
+            erasing: false,
         }
     }
 
@@ -167,11 +170,7 @@ impl Canvas {
                 }
                 let act = self.shapes[i].mouse_press(x, y, shift);
                 if act.hit {
-                    // 被选中的图形若被橡皮擦擦过，先撤销那些擦除，
-                    // 让它恢复成完整笔画后再移动 —— 即"像没有被擦除之前
-                    // 一样整体移动"，同时避免擦除痕迹留在原地擦到别处。
-                    let dropped = self.drop_erasers_overlapping(i);
-                    if act.remove_from_board || dropped {
+                    if act.remove_from_board {
                         self.remove_from_board(i);
                     }
                     self.cur = Some(self.shapes.remove(i));
@@ -193,6 +192,14 @@ impl Canvas {
         let Some(kind) = new_kind else {
             return CanvasAction::None;
         };
+        // 笔画橡皮擦：不创建图形，直接删除"碰到"的整个图形
+        //（用户要求：一碰到笔画/矩形等，就把那一次画的整个删掉）
+        if kind == Kind::EraserLine {
+            self.erasing = true;
+            self.hover = None;
+            self.erase_shapes_at(x, y);
+            return CanvasAction::None;
+        }
         let mut shape = Shape::new(kind, style);
         if kind == Kind::MosaicRect || kind == Kind::MosaicLine {
             shape.blocks = Some(Box::new(self.build_mosaic()));
@@ -204,12 +211,23 @@ impl Canvas {
     }
 
     pub fn on_mouse_drag(&mut self, x: f32, y: f32, shift: bool) {
+        if self.erasing {
+            self.erase_shapes_at(x, y);
+            return;
+        }
         if let Some(c) = self.cur.as_mut() {
             c.mouse_drag(x, y, shift);
         }
     }
 
     pub fn on_mouse_release(&mut self) {
+        if self.erasing {
+            self.erasing = false;
+            // 把标记为撤销的图形真正移除，并重绘
+            self.compact_undo();
+            self.repaint_all();
+            return;
+        }
         let Some(cur) = self.cur.as_mut() else {
             return;
         };
@@ -266,20 +284,17 @@ impl Canvas {
         None
     }
 
-    /// 把"与该图形相交的橡皮擦痕迹"标记为撤销，返回是否有变动。
-    /// 目的：笔画被擦除后若仍要移动，应该整体移动（恢复完整），
-    /// 而不是带着固定位置的擦除痕迹一起走、把别处也擦掉。
-    fn drop_erasers_overlapping(&mut self, idx: usize) -> bool {
-        if idx >= self.shapes.len() {
-            return false;
-        }
-        let b = self.shapes[idx].bounds();
+    /// 笔画橡皮擦：删除"碰到"点 (x,y) 的整个图形（那一次画的全部）。
+    /// 用包围盒+少量容差判定，符合"擦到图形就整块删掉"的直觉。
+    fn erase_shapes_at(&mut self, x: f32, y: f32) -> bool {
+        let p = Point::new(x as i32, y as i32);
         let mut hit: Vec<usize> = Vec::new();
         for (i, s) in self.shapes.iter().enumerate() {
-            if i == idx || s.state == ST_UNDO || !s.is_eraser() {
+            if s.state == ST_UNDO {
                 continue;
             }
-            if s.bounds().intersects(&b) {
+            // 容差 4px，方便擦到细线
+            if s.bounds().adjusted(-4, -4, 4, 4).contains(p) {
                 hit.push(i);
             }
         }
@@ -290,6 +305,30 @@ impl Canvas {
             self.shapes[i].state = ST_UNDO;
         }
         true
+    }
+
+    /// 清掉已撤销的图形（擦除结束时调用）
+    fn compact_undo(&mut self) {
+        while let Some(pos) = self.shapes.iter().position(|s| s.state == ST_UNDO) {
+            self.shapes.remove(pos);
+        }
+    }
+
+    /// 全量重绘图形层（背景不参与）
+    fn repaint_all(&mut self) {
+        if self.board.is_none() {
+            return;
+        }
+        if let Some(b) = self.board.as_mut() {
+            b.fill(0);
+        }
+        let g = self.board_graphics();
+        for s in self.shapes.iter() {
+            if s.state == ST_UNDO {
+                continue;
+            }
+            s.paint(&g);
+        }
     }
 
     pub fn remove_from_board(&mut self, idx: usize) {
@@ -440,53 +479,42 @@ mod tests {
         assert!(cur.state == ST_TEMP || cur.state > ST_READY, "新图形应是进行中状态");
     }
 
-    fn make_ready_eraser() -> Shape {
-        let mut er = Shape::new(Kind::EraserRect, Style::default());
-        er.mouse_press(50.0, 15.0, false);
-        er.mouse_drag(70.0, 25.0, false);
-        let _ = er.mouse_release();
-        er.state = ST_READY;
-        er
-    }
-
-    /// 橡皮擦痕迹不能被选中/移动（"擦掉就是擦掉了"）。
+    /// 笔画橡皮擦：碰到图形就把"那一次画的整个图形"删掉。
     #[test]
-    fn eraser_shape_is_not_selectable() {
-        let mut c = Canvas::new(Bitmap::new(200, 200));
-        let mut er = make_ready_eraser();
-        er.hover = 0; // 即使鼠标正好悬在它的拖拽点上
-        c.shapes.push(er);
-
-        let _ = c.on_mouse_press(51.0, 16.0, false, None, Style::default());
-        assert_eq!(c.shapes.len(), 1, "橡皮擦痕迹不应被取出");
-        assert!(c.cur.is_none(), "不应进入拖拽状态");
-    }
-
-    /// 鼠标悬停在橡皮擦痕迹上不应产生端点手柄（hover 必须为空）。
-    #[test]
-    fn eraser_shape_has_no_hover() {
-        let mut c = Canvas::new(Bitmap::new(200, 200));
-        c.shapes.push(make_ready_eraser());
-        let _ = c.on_mouse_move(51.0, 16.0);
-        assert!(c.hover.is_none(), "橡皮擦不应产生悬停（会画出端点手柄）");
-    }
-
-    /// 移动一个被擦除过的笔画时，与它相交的擦除痕迹应被撤销，
-    /// 使该笔画能"像没被擦除之前一样整体移动"。
-    #[test]
-    fn moving_erased_shape_drops_overlapping_erasers() {
+    fn eraser_removes_whole_shape() {
         let mut c = Canvas::new(Bitmap::new(200, 200));
         let mut line = make_ready_line(); // (20,20)->(120,20)
-        line.hover = 0;
+        line.state = ST_READY;
         c.shapes.push(line);
-        c.shapes.push(make_ready_eraser()); // 覆盖 (50,15)-(70,25)，与线段相交
 
-        let _ = c.on_mouse_press(21.0, 20.0, false, None, Style::default());
+        // 用橡皮擦按在线段中部
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
 
-        let undo_cnt = c.shapes.iter().filter(|s| s.state == ST_UNDO).count();
-        assert_eq!(undo_cnt, 1, "相交的擦除痕迹应被撤销，让笔画恢复完整");
-        assert!(c.cur.is_some(), "笔画应被取出以便整体移动");
-        assert!(c.cur.as_ref().unwrap().kind == Kind::Line);
+        assert_eq!(c.shapes.len(), 0, "碰到的图形应被整个删除");
+        assert!(c.cur.is_none(), "橡皮擦不应产生图形");
+    }
+
+    /// 笔画橡皮擦不应误删未碰到的图形。
+    #[test]
+    fn eraser_leaves_untouched_shapes() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        let mut a = make_ready_line();
+        a.state = ST_READY;
+        c.shapes.push(a);
+        let mut b = Shape::new(Kind::Line, Style::default());
+        b.mouse_press(20.0, 150.0, false);
+        b.mouse_drag(120.0, 150.0, false);
+        let _ = b.mouse_release();
+        b.state = ST_READY;
+        c.shapes.push(b);
+
+        // 只擦上面那条
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+
+        assert_eq!(c.shapes.len(), 1, "只应删掉被碰到的那个");
+        assert!(c.shapes[0].bounds().y > 100, "留下的是下面那条");
     }
 
     /// 选择模式（无绘制工具）下仍应能命中并取出已有图形用于移动/编辑。

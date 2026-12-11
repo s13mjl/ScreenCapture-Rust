@@ -90,9 +90,6 @@ pub fn run(dir: &str) {
     // 6) 矩形马赛克
     draw(&mut canvas, Kind::MosaicRect, style(red, 26.0, true), 480, 330, 760, 440);
 
-    // 7) 矩形橡皮擦（擦掉第一个矩形右下角一段）
-    draw(&mut canvas, Kind::EraserRect, style(red, 12.0, true), 190, 100, 260, 160);
-
     // 8) 标号：四个朝向
     for (i, angle) in [270.0f32, 0.0, 90.0, 180.0].iter().enumerate() {
         let mut s = Shape::new(Kind::Number, style(red, 22.0, true));

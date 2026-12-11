@@ -32,7 +32,6 @@ pub enum Kind {
     Text,
     MosaicRect,
     MosaicLine,
-    EraserRect,
     EraserLine,
 }
 
@@ -40,7 +39,7 @@ impl Kind {
     pub fn is_rect_family(self) -> bool {
         matches!(
             self,
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect
         )
     }
     pub fn is_line_family(self) -> bool {
@@ -208,7 +207,7 @@ impl Shape {
 
     pub fn paint(&self, g: &Graphics) {
         match self.kind {
-            Kind::Rect | Kind::EraserRect | Kind::MosaicRect => self.paint_rect_family(g),
+            Kind::Rect | Kind::MosaicRect => self.paint_rect_family(g),
             Kind::Ellipse => self.paint_ellipse(g),
             Kind::Arrow => self.paint_arrow(g),
             Kind::Number => self.paint_number(g),
@@ -226,18 +225,6 @@ impl Shape {
                 } else {
                     let pen = Pen::new(self.color, self.stroke);
                     g.draw_rect(&pen, &self.rect);
-                }
-            }
-            Kind::EraserRect => {
-                if self.rect.is_empty() {
-                    return;
-                }
-                if self.state == ST_READY {
-                    g.set_source_copy(true);
-                    g.fill_rectf(0x0000_0000, &self.rect);
-                    g.set_source_copy(false);
-                } else {
-                    g.fill_rectf(gfx::argb(120, 220, 80, 0), &self.rect);
                 }
             }
             Kind::MosaicRect => {
@@ -413,7 +400,7 @@ impl Shape {
                 );
                 g.draw_rect(&pen, &r);
             }
-            Kind::MosaicRect | Kind::EraserRect => {
+            Kind::MosaicRect => {
                 if self.state != ST_READY {
                     return;
                 }
@@ -442,7 +429,7 @@ impl Shape {
     pub fn mouse_move(&mut self, x: f32, y: f32, gcursor: bool) -> ActionResult {
         let mut out = ActionResult::default();
         match self.kind {
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
                 if self.state != ST_READY {
                     return out;
                 }
@@ -570,7 +557,7 @@ impl Shape {
     pub fn mouse_press(&mut self, x: f32, y: f32, shift: bool) -> ActionResult {
         let mut out = ActionResult::default();
         match self.kind {
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
                 if self.state == ST_TEMP {
                     self.state = ST_SIZING0 + 4;
                     self.press = (x, y);
@@ -657,7 +644,7 @@ impl Shape {
 
     pub fn mouse_drag(&mut self, x: f32, y: f32, shift: bool) {
         match self.kind {
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
                 if self.state == ST_READY {
                     return;
                 }
@@ -811,7 +798,7 @@ impl Shape {
     /// 返回 true 表示元素有效，需要提交到画板
     pub fn mouse_release(&mut self) -> bool {
         match self.kind {
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
                 if self.rect.is_empty() {
                     return false;
                 }
@@ -994,12 +981,12 @@ impl Shape {
     /// 是否为橡皮擦痕迹。橡皮擦是"擦掉就是擦掉"的操作结果，
     /// 不应像普通图形那样被选中/移动。
     pub fn is_eraser(&self) -> bool {
-        matches!(self.kind, Kind::EraserRect | Kind::EraserLine)
+        matches!(self.kind, Kind::EraserLine)
     }
 
     pub fn bounds(&self) -> Rect {
         match self.kind {
-            Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
+            Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
                 self.rect.to_aligned_rect().adjusted(
                     -self.stroke as i32 - 2,
                     -self.stroke as i32 - 2,

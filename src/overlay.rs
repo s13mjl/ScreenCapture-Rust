@@ -279,7 +279,8 @@ impl Overlay {
             6 => Some(Kind::Number),
             7 => Some(Kind::Line),
             8 => Some(Kind::Text),
-            9 | 10 => self.sub.as_ref().map(|s| s.new_kind()),
+            9 => self.sub.as_ref().map(|s| s.new_kind()), // 马赛克有子栏
+            10 => Some(Kind::EraserLine),                 // 笔画橡皮擦（无子栏）
             _ => None,
         }
     }
