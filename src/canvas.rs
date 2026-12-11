@@ -378,14 +378,15 @@ impl Canvas {
     /// 笔画橡皮擦：删除"碰到"点 (x,y) 的整个图形（那一次画的全部）。
     /// 用包围盒+少量容差判定，符合"擦到图形就整块删掉"的直觉。
     fn erase_shapes_at(&mut self, x: f32, y: f32) -> bool {
-        let p = Point::new(x as i32, y as i32);
         let mut hit: Vec<usize> = Vec::new();
         for (i, s) in self.shapes.iter().enumerate() {
             if s.state == ST_UNDO {
                 continue;
             }
-            // 容差 4px，方便擦到细线；只用"点命中"，与笔画粗细无关
-            if s.bounds().adjusted(-4, -4, 4, 4).contains(p) {
+            // 用"点到图形实际形状"的距离判定，而不是包围盒：
+            // 斜线的包围盒是整块矩形，鼠标落在盒内却没碰到线也会被误擦。
+            // 容差 6px 便于擦到细线，与笔画粗细无关。
+            if s.dist_to_point(x, y) <= 6.0 {
                 hit.push(i);
             }
         }
@@ -623,6 +624,26 @@ mod tests {
         assert_eq!(c.shapes.len(), 1, "普通橡皮擦不应删除已有图形");
         assert!(c.cur.is_some(), "普通橡皮擦应产生一个擦除图形");
         assert_eq!(c.cur.as_ref().unwrap().kind, Kind::EraserLine);
+    }
+
+    /// 笔画橡皮擦不应误删"落在包围盒内、但实际没碰到图形"的元素。
+    #[test]
+    fn eraser_ignores_point_inside_bounding_box_but_far_from_shape() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        // 斜线 (20,20)->(120,120)：包围盒是 100x100 的大矩形
+        let mut line = Shape::new(Kind::Line, Style::default());
+        line.mouse_press(20.0, 20.0, false);
+        line.mouse_drag(120.0, 120.0, false);
+        let _ = line.mouse_release();
+        line.state = ST_READY;
+        c.shapes.push(line);
+
+        // 该点在包围盒内，但离线段约 56px
+        let _ = c.on_mouse_press(110.0, 30.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+
+        assert_eq!(c.shapes.len(), 1, "没碰到线段，不应被擦除");
     }
 
     /// 笔画橡皮擦不应误删未碰到的图形。

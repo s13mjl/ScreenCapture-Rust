@@ -986,6 +986,98 @@ impl Shape {
         matches!(self.kind, Kind::EraserLine)
     }
 
+    /// 鼠标点到"图形可见部分"的最短距离（像素）。
+    /// 供笔画橡皮擦做命中判定：不能用包围盒 —— 斜线的包围盒是整块矩形，
+    /// 鼠标落在盒内却没碰到线也会被误擦。
+    pub fn dist_to_point(&self, x: f32, y: f32) -> f32 {
+        let half = self.stroke / 2.0;
+        let dist = match self.kind {
+            Kind::Line | Kind::MosaicLine | Kind::EraserLine => {
+                if self.pts.len() < 2 {
+                    self.pts
+                        .first()
+                        .map(|&(px, py)| ((x - px).powi(2) + (y - py).powi(2)).sqrt())
+                        .unwrap_or(f32::MAX)
+                } else {
+                    let mut best = f32::MAX;
+                    for w in self.pts.windows(2) {
+                        let d = point_seg_dist(x, y, w[0].0, w[0].1, w[1].0, w[1].1);
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                    best
+                }
+            }
+            Kind::Arrow => {
+                let mut best = f32::MAX;
+                if self.arrow.len() >= 2 {
+                    for w in self.arrow.windows(2) {
+                        let d = point_seg_dist(x, y, w[0].0, w[0].1, w[1].0, w[1].1);
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                }
+                best
+            }
+            Kind::Rect | Kind::MosaicRect => {
+                let r = self.rect;
+                let inside = x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+                if inside {
+                    if self.fill {
+                        0.0
+                    } else {
+                        // 空心矩形：只有边框附近才算碰到
+                        (x - r.x)
+                            .min(r.x + r.w - x)
+                            .min(y - r.y)
+                            .min(r.y + r.h - y)
+                    }
+                } else {
+                    let cx = x.clamp(r.x, r.x + r.w);
+                    let cy = y.clamp(r.y, r.y + r.h);
+                    ((x - cx).powi(2) + (y - cy).powi(2)).sqrt()
+                }
+            }
+            Kind::Ellipse => {
+                let r = self.rect;
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let (rx, ry) = ((r.w / 2.0).max(0.0001), (r.h / 2.0).max(0.0001));
+                // 椭圆边界用 48 段折线近似，取点到折线的最小距离
+                let mut best = f32::MAX;
+                let n = 48;
+                let mut prev = (cx + rx, cy);
+                for i in 1..=n {
+                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let p = (cx + rx * a.cos(), cy + ry * a.sin());
+                    let d = point_seg_dist(x, y, prev.0, prev.1, p.0, p.1);
+                    if d < best {
+                        best = d;
+                    }
+                    prev = p;
+                }
+                // 填充椭圆：内部也算碰到
+                let nx = (x - cx) / rx;
+                let ny = (y - cy) / ry;
+                if self.fill && nx * nx + ny * ny <= 1.0 {
+                    0.0
+                } else {
+                    best
+                }
+            }
+            // 编号 / 文本：形状不规则，用包围盒近似
+            _ => {
+                if self.bounds().contains_pt(x, y) {
+                    0.0
+                } else {
+                    f32::MAX
+                }
+            }
+        };
+        (dist - half).max(0.0)
+    }
+
     pub fn bounds(&self) -> Rect {
         match self.kind {
             Kind::Rect | Kind::Ellipse | Kind::MosaicRect => {
@@ -1040,6 +1132,20 @@ fn drag_cursor(hover: i32) -> crate::win32::window::Cursor {
         3 | 7 => Cursor::SizeHor,
         _ => Cursor::SizeAll,
     }
+}
+
+/// 点到线段的最短距离
+fn point_seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f32::EPSILON {
+        return ((px - x1).powi(2) + (py - y1).powi(2)).sqrt();
+    }
+    let t = (((px - x1) * dx + (py - y1) * dy) / len2).clamp(0.0, 1.0);
+    let cx = x1 + t * dx;
+    let cy = y1 + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
 fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
