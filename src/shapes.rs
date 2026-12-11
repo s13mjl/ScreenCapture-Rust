@@ -637,8 +637,16 @@ impl Shape {
                 }
             }
             Kind::Text => {
-                // 文本命中/编辑由画布与遮罩层单独处理
-                out.hit = false;
+                // 文本的"编辑"由画布在文本工具下处理；这里只负责**整体移动**：
+                // 在选择模式下按住文本即可拖动它。
+                if self.hover >= 0 {
+                    if self.state == ST_READY {
+                        out.remove_from_board = true;
+                    }
+                    self.state = ST_MOVING;
+                    self.press = (x, y);
+                    out.hit = true;
+                }
             }
         }
         out
@@ -793,7 +801,14 @@ impl Shape {
                     }
                 }
             }
-            Kind::Text => {}
+            Kind::Text => {
+                if self.state == ST_MOVING {
+                    let dx = (x - self.press.0).round() as i32;
+                    let dy = (y - self.press.1).round() as i32;
+                    self.container = self.container.translated(dx, dy);
+                    self.press = (x, y);
+                }
+            }
         }
     }
 

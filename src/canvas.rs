@@ -178,7 +178,9 @@ impl Canvas {
         new_kind: Option<Kind>,
         style: Style,
     ) -> CanvasAction {
-        // 文本元素：命中即重新编辑
+        // 文本元素：只有在"文本"工具下才重新编辑。
+        // 选择模式下点文本应该是移动它（交给后面"已有元素"的命中逻辑）。
+        if new_kind == Some(Kind::Text) {
         for i in (0..self.shapes.len()).rev() {
             if self.shapes[i].state == ST_UNDO {
                 continue;
@@ -198,6 +200,7 @@ impl Canvas {
                     text,
                 };
             }
+        }
         }
 
         // 已有元素：**只在"没有选中绘制工具"（选择模式）时**才做命中测试。
@@ -772,6 +775,46 @@ mod tests {
         let visible = c.shapes.iter().filter(|s| s.state != ST_UNDO).count();
         assert_eq!(visible, 0, "应撤销新画的那条；被擦除的仍保持擦除状态");
         assert_eq!(c.erase_undo.len(), 1, "擦除记录应仍然保留，等待下一次撤销");
+    }
+
+    fn ready_text() -> Shape {
+        let mut t = Shape::new(Kind::Text, Style::default());
+        t.container = Rect::new(50, 50, 120, 30);
+        t.text = "hello".to_string();
+        t.state = ST_READY;
+        t.hover = 8;
+        t
+    }
+
+    /// 选择模式下点文本应当是"移动"，而不是打开文本编辑器。
+    #[test]
+    fn select_mode_moves_text_instead_of_editing() {
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        c.shapes.push(ready_text());
+
+        let act = c.on_mouse_press(60.0, 60.0, false, None, Style::default());
+        assert!(
+            matches!(act, CanvasAction::None),
+            "选择模式不应打开文本编辑器"
+        );
+        assert!(c.cur.is_some(), "应取出文本以便拖动");
+        assert_eq!(c.cur.as_ref().unwrap().kind, Kind::Text);
+    }
+
+    /// 选中"文本"工具时，点已有文本仍然是编辑。
+    #[test]
+    fn text_tool_edits_existing_text() {
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        c.shapes.push(ready_text());
+
+        let act = c.on_mouse_press(60.0, 60.0, false, Some(Kind::Text), Style::default());
+        match act {
+            CanvasAction::OpenText { shape, text, .. } => {
+                assert!(shape.is_some(), "应针对已有文本打开编辑器");
+                assert_eq!(text, "hello");
+            }
+            CanvasAction::None => panic!("文本工具下点已有文本应打开编辑器"),
+        }
     }
 
     /// 选择模式（无绘制工具）下仍应能命中并取出已有图形用于移动/编辑。
