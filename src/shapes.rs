@@ -101,6 +101,9 @@ pub fn number_reset_by(v: i32) {
 pub struct Shape {
     pub kind: Kind,
     pub state: i32,
+    /// 绘制序号（由 Canvas 分配）：用于判断"擦除"与"画图"谁更晚，
+    /// 从而让撤销能正确回退到上一步操作。
+    pub born: u64,
     pub hover: i32,
     pub draggers: Vec<Rect>,
     pub dragger_size: i32,
@@ -151,6 +154,7 @@ impl Shape {
         let mut sh = Shape {
             kind,
             state: ST_TEMP,
+            born: 0,
             hover: -1,
             draggers: Vec::new(),
             dragger_size: dragger,

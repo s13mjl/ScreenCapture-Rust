@@ -31,6 +31,12 @@ pub struct Canvas {
     select_mode: bool,
     /// 橡皮擦是否处于"笔画橡皮擦"（对象擦除）模式；false = 普通像素擦除
     pub erase_object: bool,
+    /// 操作序号发生器（画图与擦除共用，用于判断撤销顺序）
+    op_seq: u64,
+    /// 每次笔画橡皮擦删除的图形副本（含操作序号），供撤销使用
+    erase_undo: Vec<(u64, Vec<Shape>)>,
+    /// 当前这一次擦除中已删除的图形
+    erasing_deleted: Vec<Shape>,
 }
 
 impl Canvas {
@@ -44,6 +50,9 @@ impl Canvas {
             erasing: false,
             select_mode: false,
             erase_object: false,
+            op_seq: 0,
+            erase_undo: Vec::new(),
+            erasing_deleted: Vec::new(),
         }
     }
 
@@ -68,6 +77,29 @@ impl Canvas {
     // ------------------------------------------------------------ 撤销/重做
 
     pub fn undo(&mut self) {
+        // 先判断"最近一次擦除"是否比"最近一次画图"更晚；晚于则撤销擦除。
+        // 擦除不在 shapes 里（被移除），所以必须靠操作序号来排序。
+        let last_erase = self.erase_undo.last().map(|(t, _)| *t);
+        let last_shape = self
+            .shapes
+            .iter()
+            .filter(|s| s.state != ST_UNDO)
+            .map(|s| s.born)
+            .max();
+        let undo_erase = match (last_erase, last_shape) {
+            (Some(e), Some(s)) => e > s,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if undo_erase {
+            if let Some((_, deleted)) = self.erase_undo.pop() {
+                for sh in deleted {
+                    self.shapes.push(sh);
+                }
+                self.rebuild_board();
+            }
+            return;
+        }
         if self.shapes.is_empty() {
             return;
         }
@@ -202,6 +234,7 @@ impl Canvas {
         //（用户要求：一碰到笔画/矩形等，就把那一次画的整个删掉）
         if kind == Kind::EraserLine && self.erase_object {
             self.erasing = true;
+            self.erasing_deleted.clear();
             self.hover = None;
             self.erase_shapes_at(x, y);
             return CanvasAction::None;
@@ -242,8 +275,13 @@ impl Canvas {
     pub fn on_mouse_release(&mut self) {
         if self.erasing {
             self.erasing = false;
-            // 把标记为撤销的图形真正移除，并重绘
-            self.compact_undo();
+            if !self.erasing_deleted.is_empty() {
+                // 记录这次擦除操作，让它可以被撤销
+                let seq = self.op_seq;
+                self.op_seq += 1;
+                let deleted = std::mem::take(&mut self.erasing_deleted);
+                self.erase_undo.push((seq, deleted));
+            }
             self.repaint_all();
             return;
         }
@@ -270,7 +308,7 @@ impl Canvas {
         self.commit(shape)
     }
 
-    fn commit(&mut self, shape: Shape) -> usize {
+    fn commit(&mut self, mut shape: Shape) -> usize {
         {
             let g = self.board_graphics();
             shape.paint(&g);
@@ -279,6 +317,8 @@ impl Canvas {
         while let Some(pos) = self.shapes.iter().position(|s| s.state == ST_UNDO) {
             self.shapes.remove(pos);
         }
+        shape.born = self.op_seq;
+        self.op_seq += 1;
         self.shapes.push(shape);
         self.shapes.len() - 1
     }
@@ -320,7 +360,7 @@ impl Canvas {
             if s.state == ST_UNDO {
                 continue;
             }
-            // 容差 4px，方便擦到细线
+            // 容差 4px，方便擦到细线；只用"点命中"，与笔画粗细无关
             if s.bounds().adjusted(-4, -4, 4, 4).contains(p) {
                 hit.push(i);
             }
@@ -328,18 +368,15 @@ impl Canvas {
         if hit.is_empty() {
             return false;
         }
-        for i in hit {
-            self.shapes[i].state = ST_UNDO;
+        // 从后往前移除（移除会改变索引），并把副本暂存起来供撤销
+        for &i in hit.iter().rev() {
+            let mut sh = self.shapes.remove(i);
+            sh.state = ST_READY;
+            self.erasing_deleted.push(sh);
         }
         true
     }
 
-    /// 清掉已撤销的图形（擦除结束时调用）
-    fn compact_undo(&mut self) {
-        while let Some(pos) = self.shapes.iter().position(|s| s.state == ST_UNDO) {
-            self.shapes.remove(pos);
-        }
-    }
 
     /// 全量重绘图形层（背景不参与）
     fn repaint_all(&mut self) {
@@ -560,6 +597,57 @@ mod tests {
 
         assert_eq!(c.shapes.len(), 1, "只应删掉被碰到的那个");
         assert!(c.shapes[0].bounds().y > 100, "留下的是下面那条");
+    }
+
+    /// 笔画橡皮擦的擦除必须可以撤销（恢复被删的图形）。
+    #[test]
+    fn erase_can_be_undone() {
+        crate::win32::gfx::startup(); // undo 会重绘画布，需要 GDI+
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        line.born = 0;
+        c.shapes.push(line);
+        c.op_seq = 1;
+
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+        assert_eq!(c.shapes.len(), 0, "擦除后图形应被删除");
+
+        c.undo();
+        assert_eq!(c.shapes.len(), 1, "撤销应恢复被擦除的图形");
+    }
+
+    /// 擦除之后又画了新图形：撤销应先撤销新图形，而不是恢复擦除。
+    #[test]
+    fn undo_prefers_latest_operation() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        line.born = 0;
+        c.shapes.push(line);
+        c.op_seq = 1;
+
+        // 擦除
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+        // 再画一条（序号更晚）
+        let mut b = Shape::new(Kind::Line, Style::default());
+        b.mouse_press(20.0, 150.0, false);
+        b.mouse_drag(120.0, 150.0, false);
+        let _ = b.mouse_release();
+        b.state = ST_READY;
+        b.born = 2; // 比擦除操作（seq=1）更晚
+        c.shapes.push(b);
+        c.op_seq = 5;
+
+        c.undo(); // 最近的操作是"画第二条线"，应先撤销它，而不是恢复擦除
+        let visible = c.shapes.iter().filter(|s| s.state != ST_UNDO).count();
+        assert_eq!(visible, 0, "应撤销新画的那条；被擦除的仍保持擦除状态");
+        assert_eq!(c.erase_undo.len(), 1, "擦除记录应仍然保留，等待下一次撤销");
     }
 
     /// 选择模式（无绘制工具）下仍应能命中并取出已有图形用于移动/编辑。
