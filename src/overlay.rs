@@ -29,6 +29,9 @@ const TIMER_HOVER: usize = 1;
 const TIMER_TOPMOST: usize = 3;
 const TIMER_AUTOEXIT: usize = 4;
 const TIMER_AUTO: usize = 5;
+/// 右键单击"延迟退出"用的定时器：为了能识别双击右键，单击退出必须等过
+/// 系统双击间隔，否则第一次按下就退出了、根本收不到 WM_RBUTTONDBLCLK。
+const TIMER_RBTN: usize = 6;
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -67,6 +70,8 @@ pub struct Overlay {
     auto_dir: String,
     auto_visited: Vec<Rect>,
     trace: Vec<String>,
+    /// 右键已按下、等待确认是单击（退出）还是双击（复制到剪贴板）
+    rbtn_pending: bool,
 }
 
 pub fn create() -> Option<HWND> {
@@ -128,6 +133,7 @@ impl Overlay {
             auto_dir: String::new(),
             auto_visited: Vec::new(),
             trace: Vec::new(),
+            rbtn_pending: false,
         };
         let hwnd = Window::create(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -1667,7 +1673,19 @@ impl Handler for Overlay {
                     LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
-                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    // 右键既要支持"单击退出"又要支持"双击复制到剪贴板"，
+                    // 所以不能按下就退：先挂起，等过系统双击间隔。
+                    // 若这期间收到 WM_RBUTTONDBLCLK 就取消退出并复制。
+                    self.rbtn_pending = true;
+                    let dbl = windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime();
+                    let _ = SetTimer(Some(hwnd), TIMER_RBTN, dbl.max(200), None);
+                    LRESULT(0)
+                }
+                WM_RBUTTONDBLCLK => {
+                    // 双击右键：取消挂起的退出，复制到剪贴板
+                    self.rbtn_pending = false;
+                    let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                    self.save_to_clipboard();
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
@@ -1690,6 +1708,15 @@ impl Handler for Overlay {
                         let _ = KillTimer(Some(hwnd), TIMER_AUTOEXIT);
                         window::log(&format!("自动退出 首帧后 {}ms", window::elapsed_ms()));
                         crate::win32::app::quit(0);
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_RBTN {
+                        let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                        if self.rbtn_pending {
+                            // 定时间隔内没等到双击 -> 按单击处理：退出
+                            self.rbtn_pending = false;
+                            crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                        }
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_TOPMOST {
