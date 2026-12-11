@@ -376,7 +376,9 @@ impl Shape {
     }
 
     fn paint_text(&self, g: &Graphics) {
-        if self.state != ST_READY {
+        // READY = 已提交；ST_MOVING = 正在被拖动（需要实时预览新位置）。
+        // 其他状态（如 ST_TEMP 刚创建）不绘制。
+        if self.state != ST_READY && self.state != ST_MOVING {
             return;
         }
         let font = gfx::text_font(self.stroke, self.bold, self.italic);
@@ -871,7 +873,13 @@ impl Shape {
                 self.state = ST_READY;
                 true
             }
-            Kind::Text => true,
+            Kind::Text => {
+                // 拖动结束后必须把状态恢复成 READY：
+                // paint_text 只在 READY 时才绘制，若停留在 ST_MOVING，
+                // commit 时什么都不会画 —— 表现就是"点一下文本就没了"。
+                self.state = ST_READY;
+                true
+            }
         }
     }
 

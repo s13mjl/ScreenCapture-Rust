@@ -4,7 +4,7 @@
 //! 只截屏不标注时，额外内存为 0。
 
 use crate::geom::{Point, Rect};
-use crate::shapes::{Kind, Shape, Style, ST_READY, ST_UNDO};
+use crate::shapes::{Kind, Shape, Style, ST_READY, ST_TEMP, ST_UNDO};
 use crate::win32::gdi::Bitmap;
 use crate::win32::gfx::{self, Graphics};
 use crate::win32::window::{scale, Cursor};
@@ -316,9 +316,13 @@ impl Canvas {
             return;
         };
         let kind = cur.kind;
+        // 只有"新建文本"（还没进过编辑器，state 仍是 ST_TEMP）才需要等待
+        // 编辑器提交；而"拖动已有文本"（ST_MOVING）必须正常走提交流程，
+        // 否则它会从 shapes 里被取出后永远不回去 —— 表现就是文本被删掉。
+        let awaiting_editor = kind == Kind::Text && cur.state == ST_TEMP;
         let ok = cur.mouse_release();
-        if kind == Kind::Text {
-            return; // 等待编辑器提交
+        if awaiting_editor {
+            return;
         }
         if ok {
             let shape = self.cur.take().unwrap();
@@ -562,7 +566,6 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shapes::ST_TEMP;
 
     fn make_ready_line() -> Shape {
         let mut line = Shape::new(Kind::Line, Style::default());
@@ -815,6 +818,24 @@ mod tests {
             }
             CanvasAction::None => panic!("文本工具下点已有文本应打开编辑器"),
         }
+    }
+
+    /// 回归：选择模式拖动文本后，文本不能消失（曾因 state 停在 ST_MOVING、
+    /// paint_text 直接 return 而被"删掉"）。
+    #[test]
+    fn dragging_text_keeps_it() {
+        crate::win32::gfx::startup();
+        let mut c = Canvas::new(Bitmap::new(300, 300));
+        c.shapes.push(ready_text());
+
+        let _ = c.on_mouse_press(60.0, 60.0, false, None, Style::default());
+        assert!(c.cur.is_some(), "应取出文本");
+        c.on_mouse_drag(90.0, 80.0, false);
+        c.on_mouse_release();
+
+        assert_eq!(c.shapes.len(), 1, "拖动后文本必须仍在");
+        assert_eq!(c.shapes[0].state, ST_READY, "提交后状态应为 READY");
+        assert!(c.shapes[0].container.x > 50, "位置应当被移动过");
     }
 
     /// 选择模式（无绘制工具）下仍应能命中并取出已有图形用于移动/编辑。
