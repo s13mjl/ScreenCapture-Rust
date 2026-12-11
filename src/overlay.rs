@@ -784,7 +784,14 @@ impl Overlay {
                 let inner = self.mask.intersect(&dirty);
                 if !inner.is_empty() {
                     g.set_clip(&inner);
+                    // 关键：图形层（含拖动中的文本）必须与画布层用**相同的
+                    // 文字抗锯齿方式**。画布层在 board_graphics() 里设的是灰阶，
+                    // 而这里是默认的 ClearType —— 同一段文字在"拖动中/输入中"
+                    // 和"提交后"会呈现不同粗细，看起来就像提交瞬间字形变了。
+                    g.set_text_hint_grayscale();
                     self.canvas.paint(&g);
+                    // 恢复 UI 文字用的 ClearType（工具条/尺寸标签等）
+                    g.set_text_hint_ui();
                     g.set_clip(&dirty);
                 }
             }
