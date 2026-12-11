@@ -390,6 +390,12 @@ impl Canvas {
             if s.state == ST_UNDO {
                 continue;
             }
+            // 不删"橡皮擦痕迹"本身：它是已经擦除的结果，不是可被对象擦除的图形。
+            // 否则普通橡皮擦+笔画橡皮擦混用时，笔画橡皮擦会顺手删掉普通橡皮擦
+            // 的痕迹记录，撤销时两者被绑在一起、一次撤销掉两个效果。
+            if s.is_eraser() {
+                continue;
+            }
             // 用"点到图形实际形状"的距离判定，而不是包围盒：
             // 斜线的包围盒是整块矩形，鼠标落在盒内却没碰到线也会被误擦。
             // 容差 6px 便于擦到细线，与笔画粗细无关。
@@ -668,6 +674,32 @@ mod tests {
         c.on_mouse_release();
 
         assert_eq!(c.shapes.len(), 1, "没碰到线段，不应被擦除");
+    }
+
+    /// 笔画橡皮擦不能删除"普通橡皮擦的痕迹"，否则两种橡皮擦混用时，
+    /// 撤销会把两次擦除绑在一起（一次撤回掉两个效果）。
+    #[test]
+    fn object_eraser_ignores_pixel_eraser_stroke() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
+        // 一条线
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        c.shapes.push(line);
+        // 一条普通橡皮擦痕迹（就在同一位置）
+        let mut stroke = Shape::new(Kind::EraserLine, Style::default());
+        stroke.mouse_press(40.0, 20.0, false);
+        stroke.mouse_drag(80.0, 20.0, false);
+        let _ = stroke.mouse_release();
+        stroke.state = ST_READY;
+        c.shapes.push(stroke);
+
+        // 笔画橡皮擦擦在两者重叠处
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        c.on_mouse_release();
+
+        assert_eq!(c.shapes.len(), 1, "只应删掉真正的图形，擦痕要留着");
+        assert!(c.shapes[0].is_eraser(), "留下的应当是擦痕");
     }
 
     /// 笔画橡皮擦不应误删未碰到的图形。
