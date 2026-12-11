@@ -1685,9 +1685,18 @@ impl Handler for Overlay {
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
-                    // 复制到剪贴板已改为只由"双击右键"触发；
-                    // 左键双击不再有任何特殊行为（保持默认处理）。
-                    DefWindowProcW(hwnd, msg, wp, lp)
+                    // 快速连点按钮时，Windows 不会为第二次、第三次按下再发
+                    // WM_LBUTTONDOWN，而是发 WM_LBUTTONDBLCLK。
+                    // 早先这里什么都不做，于是"连点撤销"每两次只有一次生效。
+                    // 处理方式：把它当作"第二次按下"，随后的 WM_LBUTTONUP
+                    // 会正常完成这次点击。
+                    let x = (lp.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    // 串行消息序列：DOWN, UP, DBLCLK, UP
+                    // → 这里补一次按下，即可与后面的 UP 配对成一次完整点击。
+                    self.mouse_state = 1;
+                    self.on_mouse_down(x, y);
+                    LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
                     // 右键既要支持"单击退出"又要支持"双击复制到剪贴板"，
