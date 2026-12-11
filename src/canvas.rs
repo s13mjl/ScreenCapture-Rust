@@ -29,6 +29,8 @@ pub struct Canvas {
     erasing: bool,
     /// 当前是否处于选择模式（只有选择模式才显示端点手柄与移动光标）
     select_mode: bool,
+    /// 橡皮擦是否处于"笔画橡皮擦"（对象擦除）模式；false = 普通像素擦除
+    pub erase_object: bool,
 }
 
 impl Canvas {
@@ -41,6 +43,7 @@ impl Canvas {
             hover: None,
             erasing: false,
             select_mode: false,
+            erase_object: false,
         }
     }
 
@@ -197,7 +200,7 @@ impl Canvas {
         };
         // 笔画橡皮擦：不创建图形，直接删除"碰到"的整个图形
         //（用户要求：一碰到笔画/矩形等，就把那一次画的整个删掉）
-        if kind == Kind::EraserLine {
+        if kind == Kind::EraserLine && self.erase_object {
             self.erasing = true;
             self.hover = None;
             self.erase_shapes_at(x, y);
@@ -494,6 +497,7 @@ mod tests {
     #[test]
     fn eraser_removes_whole_shape() {
         let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true; // 笔画橡皮擦（对象擦除）
         let mut line = make_ready_line(); // (20,20)->(120,20)
         line.state = ST_READY;
         c.shapes.push(line);
@@ -506,10 +510,27 @@ mod tests {
         assert!(c.cur.is_none(), "橡皮擦不应产生图形");
     }
 
+    /// 默认橡皮擦是"普通橡皮擦"（像素擦除）：按下应产生一个擦除图形，
+    /// 而不是像笔画橡皮擦那样直接删除已有图形。
+    #[test]
+    fn default_eraser_is_pixel_eraser() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        let mut line = make_ready_line();
+        line.state = ST_READY;
+        c.shapes.push(line);
+        // 不设置 erase_object（默认 false = 普通橡皮擦）
+
+        let _ = c.on_mouse_press(60.0, 20.0, false, Some(Kind::EraserLine), Style::default());
+        assert_eq!(c.shapes.len(), 1, "普通橡皮擦不应删除已有图形");
+        assert!(c.cur.is_some(), "普通橡皮擦应产生一个擦除图形");
+        assert_eq!(c.cur.as_ref().unwrap().kind, Kind::EraserLine);
+    }
+
     /// 笔画橡皮擦不应误删未碰到的图形。
     #[test]
     fn eraser_leaves_untouched_shapes() {
         let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.erase_object = true;
         let mut a = make_ready_line();
         a.state = ST_READY;
         c.shapes.push(a);

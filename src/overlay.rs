@@ -280,14 +280,7 @@ impl Overlay {
             7 => Some(Kind::Line),
             8 => Some(Kind::Text),
             // 马赛克/橡皮擦都有子栏：从子栏读取当前选项
-            9 | 10 => {
-                let sb = self.sub.as_ref()?;
-                // 橡皮擦子栏里的"笔画橡皮擦"未勾选时不启用擦除
-                if self.state == 10 && !sb.check_state("eraserObject") {
-                    return None;
-                }
-                Some(sb.new_kind())
-            }
+            9 | 10 => self.sub.as_ref().map(|s| s.new_kind()),
             _ => None,
         }
     }
@@ -1435,6 +1428,12 @@ impl Overlay {
         } else {
             let new_kind = self.current_new_kind();
             let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
+            // 橡皮擦模式：子栏勾选"笔画橡皮擦"才走对象擦除，否则是普通橡皮擦
+            self.canvas.erase_object = self.state == 10
+                && self
+                    .sub
+                    .as_ref()
+                    .map_or(false, |s| s.check_state("eraserObject"));
             let old = self.cur_bounds();
             match self.canvas.on_mouse_press(
                 x as f32,

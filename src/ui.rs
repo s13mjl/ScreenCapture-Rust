@@ -595,7 +595,7 @@ impl SubBar {
                     icon: IC_ERASER,
                     kind: ItemKind::Check,
                     state: 0,
-                    checked: true, // 默认就是笔画橡皮擦
+                    checked: false, // 默认普通橡皮擦；勾选后才是笔画橡皮擦
                     enabled: true,
                     variant: None,
                 }],
