@@ -835,18 +835,25 @@ impl Overlay {
                 let r = ed.container_rect();
                 let s = self.scale_s;
                 let pad = (3.0 * s).round() as i32;
-                let font = gfx::text_font(ed.font_px, ed.bold, ed.italic);
                 let content = ed.text();
                 if !content.is_empty() {
-                    let tr = RectF::new(
-                        (r.x + pad) as f32,
-                        (r.y + pad - 1) as f32,
-                        ((r.w - pad * 2).max(1) + 200) as f32,
-                        ((r.h - pad * 2).max(1)) as f32,
+                    // 关键：不再手写一份绘制参数，而是构造一个临时的文本图形，
+                    // 直接调用 **提交后用的同一个 Shape::paint**。
+                    // 之前三轮都在"让两套绘制参数对齐"，但参数太多（偏移/尺寸/
+                    // 字号/对齐/换行/抗锯齿），每轮都会漏一两项，导致提交前后
+                    // 始终有细微的位置与粗细差异。共用同一份代码可以从根上消除差异。
+                    let mut tmp = crate::shapes::Shape::new(
+                        crate::shapes::Kind::Text,
+                        crate::shapes::Style::default(),
                     );
-                    // 与最终提交后的绘制参数保持一致（同一个 GDI+ 路径），
-                    // 这样输入中与输入完成的颜色、抗锯齿完全相同。
-                    g.draw_text(&content, &font, ed.color, &tr, 0, 0, false);
+                    tmp.text = content;
+                    tmp.container = r;
+                    tmp.stroke = ed.font_px;
+                    tmp.bold = ed.bold;
+                    tmp.italic = ed.italic;
+                    tmp.color = ed.color;
+                    tmp.state = crate::shapes::ST_READY;
+                    tmp.paint(&g);
                 }
                 // 插入符：常亮竖线（位置取 EDIT 的 caret）
                 let cp = ed.caret_pos().unwrap_or(crate::geom::Point::new(0, 0));
