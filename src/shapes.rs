@@ -991,6 +991,12 @@ impl Shape {
     }
 
     /// 屏幕坐标包围盒（用于局部刷新）
+    /// 是否为橡皮擦痕迹。橡皮擦是"擦掉就是擦掉"的操作结果，
+    /// 不应像普通图形那样被选中/移动。
+    pub fn is_eraser(&self) -> bool {
+        matches!(self.kind, Kind::EraserRect | Kind::EraserLine)
+    }
+
     pub fn bounds(&self) -> Rect {
         match self.kind {
             Kind::Rect | Kind::Ellipse | Kind::MosaicRect | Kind::EraserRect => {
