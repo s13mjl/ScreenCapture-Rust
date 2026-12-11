@@ -251,6 +251,11 @@ impl Canvas {
             if self.shapes[i].state == ST_UNDO {
                 continue;
             }
+            // 橡皮擦痕迹不参与悬停：否则鼠标划过时会把它的端点手柄画出来，
+            // 让人误以为这块擦痕可以拖拽（它实际已不可选中）。
+            if self.shapes[i].is_eraser() {
+                continue;
+            }
             let act = self.shapes[i].mouse_move(x, y, true);
             if act.hit {
                 self.hover = Some(i);
@@ -330,7 +335,11 @@ impl Canvas {
         }
         if let Some(idx) = self.hover {
             if let Some(s) = self.shapes.get(idx) {
-                s.paint_dragger(g);
+                // 二次保护：橡皮擦痕迹即使因为状态残留被设为 hover，
+                // 也绝不绘制端点手柄。
+                if !s.is_eraser() {
+                    s.paint_dragger(g);
+                }
             }
         }
     }
@@ -451,6 +460,15 @@ mod tests {
         let _ = c.on_mouse_press(51.0, 16.0, false, None, Style::default());
         assert_eq!(c.shapes.len(), 1, "橡皮擦痕迹不应被取出");
         assert!(c.cur.is_none(), "不应进入拖拽状态");
+    }
+
+    /// 鼠标悬停在橡皮擦痕迹上不应产生端点手柄（hover 必须为空）。
+    #[test]
+    fn eraser_shape_has_no_hover() {
+        let mut c = Canvas::new(Bitmap::new(200, 200));
+        c.shapes.push(make_ready_eraser());
+        let _ = c.on_mouse_move(51.0, 16.0);
+        assert!(c.hover.is_none(), "橡皮擦不应产生悬停（会画出端点手柄）");
     }
 
     /// 移动一个被擦除过的笔画时，与它相交的擦除痕迹应被撤销，
