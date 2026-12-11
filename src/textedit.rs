@@ -92,10 +92,14 @@ impl TextEditor {
             OWNER_HWND = owner;
             TEXT_COLOR = color;
 
-            // 背景色：取图像局部颜色作为抠色键 → 视觉上完全透明
+            // 编辑框本身完全不上屏（alpha=0）：文字改由遮罩层用 GDI+ 统一绘制。
+            // 原因：色键透明是"全有或全无"，文字抗锯齿边缘会混入键色，斜体时
+            // 尤其明显（看起来有淡灰底）；而且 EDIT 用 GDI 渲染、最终图形用
+            // GDI+ 渲染，两者抗锯齿不同 → 提交前后颜色会变。
+            // 保留 KEY_COLOR 仅用于 EDIT 的背景刷（反正不可见）。
             let key = sample_color & 0x00FF_FFFF;
             KEY_COLOR = key;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(key), 0, LWA_COLORKEY);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
 
             // 字体
             let hfont = create_font(font_px, bold, italic);
@@ -156,6 +160,18 @@ impl TextEditor {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetFocus(Some(hwnd));
             Some(ed)
+        }
+    }
+
+    /// 插入符的位置（编辑框客户区坐标）。用于在遮罩层自绘光标。
+    pub fn caret_pos(&self) -> Option<Point> {
+        unsafe {
+            let mut p = windows::Win32::Foundation::POINT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetCaretPos(&mut p).is_ok() {
+                Some(Point::new(p.x, p.y))
+            } else {
+                None
+            }
         }
     }
 

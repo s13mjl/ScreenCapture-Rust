@@ -819,9 +819,33 @@ impl Overlay {
             // 气泡与工具条同处一块后缓冲，一次上屏（不单独建窗口，避免跨窗口闪烁）
             Tooltip::paint(&g, self.ox, self.oy);
 
-            // 文本编辑框虚线边框
+            // 文本编辑框：自绘文字 + 光标（编辑框窗口本身是透明的）
             if let Some(ed) = self.editor.as_ref() {
                 let r = ed.container_rect();
+                let s = self.scale_s;
+                let pad = (3.0 * s).round() as i32;
+                let font = gfx::text_font(ed.font_px, ed.bold, ed.italic);
+                let content = ed.text();
+                if !content.is_empty() {
+                    let tr = RectF::new(
+                        (r.x + pad) as f32,
+                        (r.y + pad - 1) as f32,
+                        ((r.w - pad * 2).max(1) + 200) as f32,
+                        ((r.h - pad * 2).max(1)) as f32,
+                    );
+                    // 与最终提交后的绘制参数保持一致（同一个 GDI+ 路径），
+                    // 这样输入中与输入完成的颜色、抗锯齿完全相同。
+                    g.draw_text(&content, &font, ed.color, &tr, 0, 0, false);
+                }
+                // 插入符：常亮竖线（位置取 EDIT 的 caret）
+                let cp = ed.caret_pos().unwrap_or(crate::geom::Point::new(0, 0));
+                let cx = r.x + pad + cp.x;
+                let cy = r.y + pad + cp.y;
+                let caret_h = (ed.font_px * 1.25).round() as i32;
+                g.fill_rectf(
+                    ed.color,
+                    &RectF::new(cx as f32, cy as f32, (1.5 * s).max(1.0), caret_h as f32),
+                );
                 let pen = Pen::new(ed.color, 1.0 * self.scale_s).dashed(&[3.0, 3.0]);
                 g.draw_rect(
                     &pen,
