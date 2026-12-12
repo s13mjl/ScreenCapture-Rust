@@ -10,14 +10,6 @@ Windows 截图工具 [ScreenCapture](https://github.com/xland/ScreenCapture)（Q
 > **下载**：直接取 [Releases](https://github.com/s13mjl/ScreenCapture-Rust/releases) 里的
 > `ScreenCapture.exe`，双击即用，无需安装。
 
-| 取景遮罩（2×） | 工具条与子工具条（2×） |
-| --- | --- |
-| ![overlay](docs/screenshots/overlay-2x.png) | ![toolbar](docs/screenshots/toolbar-2x.png) |
-
-| 各类标注的独立渲染 | 实际标注结果（自动自检产出） |
-| --- | --- |
-| ![shapes](docs/screenshots/shapes-render.png) | ![result](docs/screenshots/annotated-result.png) |
-
 ---
 
 ## 1. 实测数据（本机 1920×1080 / 100% 缩放 / Windows 11 26200）
