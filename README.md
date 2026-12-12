@@ -59,7 +59,7 @@ Windows 截图工具 [ScreenCapture](https://github.com/xland/ScreenCapture)（Q
 
 ```powershell
 cd ScreenCapture-Rust
-.uild.ps1   # 构建 + 嵌入图标（等价于 cargo build --release + 图标注入）
+.\build.ps1   # 构建 + 嵌入图标（等价于 cargo build --release + 图标注入）
 # 或者：cargo build --release  # 不带 exe 图标
 # 产物：target\release\ScreenCapture.exe
 ```
