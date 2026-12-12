@@ -4,8 +4,11 @@ Windows 截图工具 [ScreenCapture](https://github.com/xland/ScreenCapture)（Q
 纯 Rust + Win32/GDI/GDI+ 实现，不依赖 Qt、不依赖任何运行库。
 
 ```
-单个可执行文件 · 450 KB · 无 DLL 依赖 · 首帧 51–56 ms（1920×1080）
+单个可执行文件 · 无 DLL 依赖 · 首帧 51–56 ms（1920×1080）
 ```
+
+> **下载**：直接取 [Releases](https://github.com/s13mjl/ScreenCapture-Rust/releases) 里的
+> `ScreenCapture.exe`，双击即用，无需安装。
 
 | 取景遮罩（2×） | 工具条与子工具条（2×） |
 | --- | --- |
