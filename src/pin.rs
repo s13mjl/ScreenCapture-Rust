@@ -480,6 +480,19 @@ impl Handler for Pin {
                         g.reset_world();
                         g.reset_clip();
 
+                        // 图片之外的工具栏区域：铺独立底色 + 一条分隔线。
+                        // 之前整窗都是纯白、工具栏紧贴图片下沿，视觉上像是"浮在
+                        // 图片上面"；这里明确区分出"工具栏区"在图片之外。
+                        if self.bar.is_some() {
+                            let s = scale();
+                            let gap = (chh - img_h).max(1);
+                            g.fill_rect(0xFFF5_F5F5, &Rect::new(0, img_h, cw, gap));
+                            g.fill_rect(
+                                0xFFDC_DCDC,
+                                &Rect::new(0, img_h, cw, (1.0 * s).round().max(1.0) as i32),
+                            );
+                        }
+
                         // 缩放比例
                         if self.scale_num != 1.0 {
                             let s = scale();
