@@ -206,25 +206,7 @@ src/
 
 ---
 
-## 8. 关于 rust-anything
-
-按要求先跑了 `rust-anything analyze`：
-
-```
-$ rust-anything analyze ScreenCapture-origin
-# => 误判为 C#（.sln/vcxproj）
-$ rust-anything analyze ScreenCapture-origin --lang c
-# => 40 个文件、39 个解析失败（C++/Qt 语法），只得出 4 个 "caution" 单元
-```
-
-该工具 v2.1.0 支持 TS/JS、Python、C、Go、Ruby、Java、Kotlin、PHP、C#，**没有 C++/Qt 解析器**，
-因此它的 `analyze → bridge → record → diff → gate` 流水线（依赖可执行探针 + JS 桥接）无法用于本项目。
-本项目沿用了它的方法论：先产出迁移计划（本文档 + `docs/port-mapping.md`），
-再按"单元"逐个移植，并用可复现的**行为验证**（CLI 退出码 + 截图产物 + `SC_SELFTEST` 脚本截图）代替它的 `diff`。
-
----
-
-## 9. 开发钩子与自检
+## 8. 开发钩子与自检
 
 全部为**开发/自动化**用途，不设置时不产生任何行为与开销：
 
@@ -262,6 +244,6 @@ cargo test --release
 
 ---
 
-## 10. 授权
+## 9. 授权
 
 与原项目一致：MIT（见 `LICENSE`）。原项目版权归 LiuXiaolun 所有。
