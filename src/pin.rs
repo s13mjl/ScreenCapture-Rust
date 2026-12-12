@@ -261,6 +261,11 @@ impl Pin {
             b.set_enabled("undo", false);
             b.set_enabled("redo", false);
             self.bar = Some(b);
+            // 必须真正切回"编辑态"：ST_TOOL 才会让 on_lbutton_down 走工具分支。
+            // 之前漏了这一步，state 仍停在 ST_START（浏览态），
+            // 于是鼠标只能拖窗口、画不了任何标注。
+            self.state = ST_TOOL;
+            self.cursor = Cursor::Cross;
             self.resize_window();
         }
     }
@@ -583,11 +588,27 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
-                    self.save_clipboard();
+                    if self.bar.is_some() {
+                        // 编辑态：连点左键应等同于再按一次（继续绘制），
+                        // 而不是"复制到剪贴板"——与初次标注时的手感保持一致。
+                        let x = (lp.0 & 0xFFFF) as i16 as i32;
+                        let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let _ = SetCapture(hwnd);
+                        self.on_lbutton_down(x, y);
+                    } else {
+                        self.save_clipboard();
+                    }
                     LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
-                    crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    if self.bar.is_some() {
+                        // 编辑态：右键结束本次编辑（回到浏览态），不关闭钉图；
+                        // 只有浏览态右键才是"关掉这张钉图"。
+                        self.reset_tool();
+                        self.invalidate();
+                    } else {
+                        crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                    }
                     LRESULT(0)
                 }
                 WM_MOUSEWHEEL => {
