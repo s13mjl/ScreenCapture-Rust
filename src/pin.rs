@@ -92,14 +92,8 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
             0,
             windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY,
         );
-        // 与原版一致：扩展 1px 边框，让系统画出细边和阴影
-        let margins = windows::Win32::UI::Controls::MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
-        };
-        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // 注意：这里不能再做 DwmExtendFrameIntoClientArea —— 它会让窗口改由 DWM
+        // 合成，从而盖掉 WS_EX_LAYERED + 色键的透明效果（工具栏区域又会变白）。
         let policy: i32 = 2; // DWMNCRP_ENABLED
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
@@ -158,6 +152,10 @@ impl Pin {
         }
         if let Some(sub) = self.sub.as_ref() {
             w = w.max(sub.x + sub.w);
+        }
+        // tooltip 画在按钮下方、文字较长时会伸出工具栏右边界，留一段余量
+        if self.bar.is_some() || self.sub.is_some() {
+            w += (120.0 * scale()).round() as i32;
         }
         w.max(1)
     }
@@ -923,7 +921,13 @@ impl Pin {
         let ix = x as f32 / sc;
         let iy = y as f32 / sc;
 
-        if self.state > ST_TOOL {
+        // 编辑态（展开工具栏）时一律交给画布处理：
+        //  - 选中了工具 → new_kind = Some(工具) → 新建图形；
+        //  - 没选中工具（state <= ST_TOOL）→ new_kind = None → 选择模式
+        //    （点已有图形可移动）。
+        // 之前只看 `state > ST_TOOL`，一旦取消选中工具（state 回到 ST_TOOL）
+        // 就会落进 else 分支、什么都不做，看起来就是"选了工具也画不了"。
+        if self.state > ST_TOOL || self.bar.is_some() {
             let new_kind = self.current_new_kind();
             let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
             match self.canvas.on_mouse_press(ix, iy, is_shift(), new_kind, style) {
