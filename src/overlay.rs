@@ -32,6 +32,8 @@ const TIMER_AUTO: usize = 5;
 /// 右键单击"延迟退出"用的定时器：为了能识别双击右键，单击退出必须等过
 /// 系统双击间隔，否则第一次按下就退出了、根本收不到 WM_RBUTTONDBLCLK。
 const TIMER_RBTN: usize = 6;
+/// 显示工具栏后的"再确认"定时器：若那一帧没画上去，稍后再强制重绘一次
+const TIMER_BAR_RECHECK: usize = 7;
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -1542,6 +1544,14 @@ impl Overlay {
                 // 立即同步重绘：只 InvalidateRect 的话要等消息队列空闲才处理 WM_PAINT，
                 // 期间若鼠标还在动（WM_MOUSEMOVE 优先级更高）就被推迟，
                 // 表现为"框选完工具栏不显示，直到鼠标移到工具栏位置触发 hover 重绘才出现"。
+                if window::log_on() {
+                    let b = self.bar.as_ref().map(|b| b.rect());
+                    window::log(&format!(
+                        "SHOWBAR state={} mask=({},{},{},{}) bar_visible={} bar={:?}",
+                        self.state, self.mask.x, self.mask.y, self.mask.w, self.mask.h,
+                        self.bar_visible, b
+                    ));
+                }
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
                         Some(self.hwnd),
@@ -1550,6 +1560,8 @@ impl Overlay {
                         windows::Win32::Graphics::Gdi::RDW_INVALIDATE
                             | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
                     );
+                    // 兜底：同步重绘后如果这一帧被后续消息/合成吞掉，稍后再画一次
+                    let _ = SetTimer(Some(self.hwnd), TIMER_BAR_RECHECK, 150, None);
                 }
             } else {
                 let old = self.cur_bounds();
@@ -1798,6 +1810,20 @@ impl Handler for Overlay {
                         let _ = KillTimer(Some(hwnd), TIMER_AUTOEXIT);
                         window::log(&format!("自动退出 首帧后 {}ms", window::elapsed_ms()));
                         crate::win32::app::quit(0);
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_BAR_RECHECK {
+                        let _ = KillTimer(Some(hwnd), TIMER_BAR_RECHECK);
+                        if self.state == ST_TOOL && self.bar_visible {
+                            self.invalidate_all();
+                            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                                Some(hwnd),
+                                None,
+                                None,
+                                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                                    | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+                            );
+                        }
                         return LRESULT(0);
                     }
                     if wp.0 == TIMER_RBTN {
