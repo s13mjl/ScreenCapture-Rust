@@ -957,6 +957,10 @@ impl Pin {
                 self.btns_hover = idx;
                 self.invalidate();
             }
+            // 悬停在右上角按钮（继续编辑 / 关闭）上时用普通光标（箭头），
+            // 不能沿用“移动图片”的 SizeAll。
+            self.cursor = Cursor::Arrow;
+            return;
         } else if self.btns_hover != -1 {
             self.btns_hover = -1;
             self.invalidate();
