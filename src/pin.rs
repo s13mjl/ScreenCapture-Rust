@@ -261,10 +261,10 @@ impl Pin {
             b.set_enabled("undo", false);
             b.set_enabled("redo", false);
             self.bar = Some(b);
-            // 必须真正切回"编辑态"：ST_TOOL 才会让 on_lbutton_down 走工具分支。
-            // 之前漏了这一步，state 仍停在 ST_START（浏览态），
-            // 于是鼠标只能拖窗口、画不了任何标注。
-            self.state = ST_TOOL;
+            // 必须切到 > ST_TOOL 的状态，on_lbutton_down 里才走"画布编辑"分支
+            // （判断条件是 `state > ST_TOOL`）。ST_TOOL 本身仍会落进"拖动窗口"
+            // 分支，所以这里用 ST_TOOL + 1（= 3，对应矩形工具）。
+            self.state = ST_TOOL + 1;
             self.cursor = Cursor::Cross;
             self.resize_window();
         }
