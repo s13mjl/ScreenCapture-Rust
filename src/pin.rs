@@ -604,7 +604,7 @@ impl Handler for Pin {
                             sl.dragging = false;
                         }
                     }
-                    if self.state > ST_TOOL {
+                    if self.state > ST_TOOL || self.bar.is_some() {
                         self.canvas.on_mouse_release();
                         self.invalidate();
                     }
@@ -819,7 +819,7 @@ impl Pin {
         let iy = y as f32 / sc;
 
         if self.dragging {
-            if self.state > ST_TOOL {
+            if self.state > ST_TOOL || self.bar.is_some() {
                 self.canvas.on_mouse_drag(ix, iy, is_shift());
                 self.invalidate();
             } else if self.moving {
@@ -925,7 +925,7 @@ impl Pin {
         //    （点已有图形可移动）。
         // 之前只看 `state > ST_TOOL`，一旦取消选中工具（state 回到 ST_TOOL）
         // 就会落进 else 分支、什么都不做，看起来就是"选了工具也画不了"。
-        if self.state > ST_TOOL {
+        if self.state > ST_TOOL || self.bar.is_some() {
             let new_kind = self.current_new_kind();
             let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
             match self.canvas.on_mouse_press(ix, iy, is_shift(), new_kind, style) {
