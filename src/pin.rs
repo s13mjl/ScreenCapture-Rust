@@ -43,6 +43,10 @@ pub struct Pin {
     editor_shape: Option<usize>,
     cursor: Cursor,
     back: Option<Bitmap>,
+    /// 悬停超时定时器（同 overlay：画完图 800ms 后清掉 hover 端点手柄）
+    hover_timer_on: bool,
+    /// 右键挂起（同 overlay：等双击间隔判断单击/双击）
+    rbtn_pending: bool,
 }
 
 pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
@@ -66,6 +70,8 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         editor_shape: None,
         cursor: Cursor::SizeAll,
         back: None,
+        hover_timer_on: false,
+        rbtn_pending: false,
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
@@ -125,6 +131,11 @@ pub fn pin_from_overlay(ov: &mut crate::overlay::Overlay) {
 }
 
 pub const WM_APP_OVERLAY_DESTROY: u32 = 0x8000 + 0x31;
+
+/// 与 overlay 的 TIMER_HOVER 一致：画完图后 800ms 清除 hover 手柄
+const TIMER_HOVER: usize = 1;
+/// 与 overlay 的 TIMER_RBTN 一致：右键挂起定时器
+const TIMER_RBTN: usize = 6;
 
 impl Pin {
     fn img_w(&self) -> i32 {
@@ -252,6 +263,30 @@ impl Pin {
         let img = self.target_image();
         if util::save_to_file(&img) {
             crate::win32::app::quit(exit_code::SAVE_FILE);
+        }
+    }
+
+    fn show_slider_tip(&self, x: i32) {
+        let s = scale();
+        if let Some(sb) = self.sub.as_ref() {
+            if let Some(sl) = sb.slider {
+                let text = format!(
+                    "{}{}",
+                    crate::lang::t(crate::app::lang(), "strokeCtrl"),
+                    sl.value
+                );
+                let kx = sb.x + sl.knob_x() as i32 - (10.0 * s) as i32;
+                let ky = sb.y - (30.0 * s) as i32;
+                let _ = x;
+                let _ = Tooltip::show_at(&text, kx, ky);
+            }
+        }
+    }
+
+    fn set_hover_timer(&mut self) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_HOVER, 800, None);
+            self.hover_timer_on = true;
         }
     }
 
@@ -402,11 +437,30 @@ impl Pin {
         };
         // 客户区坐标 = 图像坐标 * 缩放
         let (ox, oy) = self.client_origin();
-        let cx = img_pos.x as f32 * self.scale_num;
-        let cy = img_pos.y as f32 * self.scale_num;
-        let pos = Point::new(ox + cx as i32, oy + cy as i32);
+        let sc = self.scale_num.max(0.01);
+        let pos = Point::new(
+            ox + (img_pos.x as f32 * sc) as i32,
+            oy + (img_pos.y as f32 * sc) as i32,
+        );
         let sample = self.sample_color(img_pos.x + 20, img_pos.y + 10);
-        let font_scaled = font_px * self.scale_num;
+        let font_scaled = font_px * sc;
+        // 与 overlay 一致：新建文本先在画布上放一个临时文本图形（图像坐标），
+        // 编辑期间由画布统一渲染，提交前后无差异。
+        let shape = match shape {
+            Some(i) => Some(i),
+            None => {
+                let mut tmp =
+                    crate::shapes::Shape::new(Kind::Text, crate::shapes::Style::default());
+                tmp.container = crate::geom::Rect::new(img_pos.x, img_pos.y, 20, 20);
+                tmp.text = text.clone();
+                tmp.color = color;
+                tmp.stroke = font_px;
+                tmp.bold = bold;
+                tmp.italic = italic;
+                tmp.state = crate::shapes::ST_READY;
+                Some(self.canvas.push_shape(tmp))
+            }
+        };
         if let Some(mut ed) = TextEditor::open(
             self.hwnd,
             pos,
@@ -420,7 +474,34 @@ impl Pin {
             ed.remeasure();
             self.editor = Some(ed);
             self.editor_shape = shape;
+            self.sync_editor_to_canvas();
         }
+    }
+
+    /// 把编辑器当前内容同步到画布上的临时文本图形（客户区坐标 → 图像坐标）。
+    fn sync_editor_to_canvas(&mut self) {
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(idx) = self.editor_shape else {
+            return;
+        };
+        let r0 = ed.container_rect();
+        let (ox, oy) = self.client_origin();
+        let sc = self.scale_num.max(0.01);
+        let rect = Rect::new(
+            ((r0.x - ox) as f32 / sc) as i32,
+            ((r0.y - oy) as f32 / sc) as i32,
+            ((r0.w as f32 / sc) as i32).max(1),
+            ((r0.h as f32 / sc) as i32).max(1),
+        );
+        let (t, fp, b, it) = (
+            ed.text(),
+            ed.font_px / sc,
+            ed.bold,
+            ed.italic,
+        );
+        self.canvas.update_text_shape(idx, rect, t, fp, b, it);
     }
 
     fn sample_color(&self, x: i32, y: i32) -> u32 {
@@ -453,9 +534,11 @@ impl Pin {
         let idx = self.editor_shape.take();
         if text.is_empty() {
             self.canvas.cancel_text(idx);
-        } else {
+        } else if let Some(i) = idx {
+            // 文本在编辑期间已经是画布上的真实图形（见 open_text_editor），
+            // 这里只同步最终内容，不再重复 commit（否则会重复入栈、索引错乱）。
             self.canvas
-                .finish_text(idx, rect, text, font_px, bold, italic);
+                .update_text_shape(i, rect, text, font_px / sc, bold, italic);
         }
         self.invalidate();
     }
@@ -506,6 +589,29 @@ impl Handler for Pin {
                         self.canvas.paint(&g);
                         g.reset_world();
                         g.reset_clip();
+
+                        // 文本编辑光标（文本本体已是画布图形，由 canvas.paint 画出；
+                        // 这里只画插入符，坐标= 容器 + 内边距 + caret - 窗口原点）
+                        if let Some(ed) = self.editor.as_ref() {
+                            let s2 = scale();
+                            let pad = (3.0 * s2).round() as i32;
+                            if let Some(cp) = ed.caret_pos() {
+                                let r0 = ed.container_rect();
+                                let (wx, wy) = self.client_origin();
+                                let cx = r0.x + pad + cp.x - wx;
+                                let cy = r0.y + pad + cp.y - wy;
+                                let caret_h = (ed.font_px * 1.25).round() as i32;
+                                g.fill_rectf(
+                                    ed.color,
+                                    &crate::geom::RectF::new(
+                                        cx as f32,
+                                        cy as f32,
+                                        (1.5 * s2).max(1.0),
+                                        caret_h as f32,
+                                    ),
+                                );
+                            }
+                        }
 
                         // 缩放比例
                         if self.scale_num != 1.0 {
@@ -594,9 +700,16 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 0x02A3u32 => {
-                    // WM_MOUSELEAVE
+                    // WM_MOUSELEAVE：鼠标移出窗口时清掉所有悬停态（同 overlay）
                     self.btns_visible = false;
                     self.btns_hover = -1;
+                    if let Some(b) = self.bar.as_mut() {
+                        b.hover = -1;
+                    }
+                    if let Some(sb) = self.sub.as_mut() {
+                        sb.hover_kind = HoverKind::None;
+                    }
+                    let _ = Tooltip::hide();
                     self.invalidate();
                     LRESULT(0)
                 }
@@ -620,6 +733,8 @@ impl Handler for Pin {
                         self.canvas.on_mouse_release();
                         self.sync_undo();
                         self.invalidate();
+                        // 同 overlay：画完 800ms 后清掉 hover 端点手柄
+                        self.set_hover_timer();
                     }
                     LRESULT(0)
                 }
@@ -637,14 +752,18 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_RBUTTONDOWN => {
-                    if self.bar.is_some() {
-                        // 编辑态：右键结束本次编辑（回到浏览态），不关闭钉图；
-                        // 只有浏览态右键才是"关掉这张钉图"。
-                        self.reset_tool();
-                        self.invalidate();
-                    } else {
-                        crate::win32::app::quit(exit_code::RIGHT_CLICK);
-                    }
+                    // 与 overlay 一致：先挂起，等过系统双击间隔；
+                    // 这期间若收到双击右键就改复制到剪贴板，否则按单击退出。
+                    self.rbtn_pending = true;
+                    let dbl = windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime();
+                    let _ = SetTimer(Some(hwnd), TIMER_RBTN, dbl.max(200), None);
+                    LRESULT(0)
+                }
+                WM_RBUTTONDBLCLK => {
+                    // 双击右键：取消退出，复制到剪贴板（同 overlay）
+                    self.rbtn_pending = false;
+                    let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                    self.save_clipboard();
                     LRESULT(0)
                 }
                 WM_MOUSEWHEEL => {
@@ -667,16 +786,31 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
+                    // 与 overlay.on_key 保持同一套快捷键
                     let vk = wp.0 as u16;
-                    if vk == VK_ESCAPE.0 {
-                        crate::win32::app::quit(exit_code::ESC);
-                        return LRESULT(0);
+                    match vk {
+                        0x1B => {
+                            crate::win32::app::quit(exit_code::ESC);
+                            return LRESULT(0);
+                        }
+                        0x2E | 0x08 => {
+                            // Delete / Backspace：删除当前悬停的图形
+                            if self.canvas.remove_hover() {
+                                self.sync_undo();
+                                self.invalidate();
+                            }
+                            return LRESULT(0);
+                        }
+                        0x0D => {
+                            // Enter：复制到剪贴板
+                            self.save_clipboard();
+                            return LRESULT(0);
+                        }
+                        _ => {}
                     }
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     if ctrl {
                         match vk as u8 as char {
-                            'S' => self.save_file(),
-                            'C' => self.save_clipboard(),
                             'Z' => {
                                 self.canvas.undo();
                                 self.sync_undo();
@@ -687,7 +821,36 @@ impl Handler for Pin {
                                 self.sync_undo();
                                 self.invalidate();
                             }
+                            'S' => self.save_file(),
+                            'C' => self.save_clipboard(),
+                            'R' => crate::util::copy_color_and_exit(0),
+                            'H' => crate::util::copy_color_and_exit(1),
+                            'K' => crate::util::copy_color_and_exit(2),
+                            'P' => {
+                                let p = crate::win32::window::screen_cursor_pos();
+                                crate::win32::gdi::set_clipboard_text(&format!(
+                                    "{},{}",
+                                    p.x, p.y
+                                ));
+                            }
                             _ => {}
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_TIMER => {
+                    if wp.0 == TIMER_HOVER {
+                        let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+                        self.hover_timer_on = false;
+                        self.canvas.hover = None;
+                        self.invalidate();
+                    }
+                    if wp.0 == TIMER_RBTN {
+                        let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                        if self.rbtn_pending {
+                            // 双击间隔内没等到双击 -> 按单击处理：退出（同 overlay）
+                            self.rbtn_pending = false;
+                            crate::win32::app::quit(exit_code::RIGHT_CLICK);
                         }
                     }
                     LRESULT(0)
@@ -715,6 +878,8 @@ impl Handler for Pin {
                             ed.set_font_size(px);
                         }
                     }
+                    // 同 overlay：内容变化时把最新文本同步到画布图形
+                    self.sync_editor_to_canvas();
                     self.invalidate();
                     LRESULT(0)
                 }
@@ -761,6 +926,22 @@ impl Pin {
         }
         let img_w = self.img_w();
         let img_h = self.img_h();
+
+        // 滑块拖动中：实时更新粗细并显示数值提示（overlay 同样处理）
+        let slider_dragging = self
+            .sub
+            .as_ref()
+            .and_then(|sb| sb.slider)
+            .map(|sl| sl.dragging)
+            .unwrap_or(false);
+        if slider_dragging {
+            if let Some(sb) = self.sub.as_mut() {
+                sb.set_slider_by_x(x, Point::new(0, 0));
+            }
+            self.show_slider_tip(x);
+            self.invalidate();
+            return;
+        }
 
         // 右上角按钮
         if y < (30.0 * s) as i32 && x >= img_w - (66.0 * s) as i32 && x < img_w {
@@ -875,6 +1056,8 @@ impl Pin {
     }
 
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
+        // 同 overlay：按下时收起提示框，避免旧提示残留在屏幕上
+        let _ = Tooltip::hide();
         let s = scale();
         let img_w = self.img_w();
         let img_h = self.img_h();
