@@ -270,9 +270,8 @@ impl Pin {
             let mut b = MainBar::new(false);
             b.x = 0;
             b.y = self.img_h() + (4.0 * s) as i32;
-            // 注意：不要禁用 "pin" —— 它正是"结束编辑、回到钉图模式"的入口
-            b.set_enabled("undo", false);
-            b.set_enabled("redo", false);
+            // 注意：不要禁用 "pin" —— 它正是"结束编辑、回到钉图模式"的入口；
+            // undo/redo 也不硬禁用，交给 sync_undo 按画布状态刷新（同 overlay）。
             self.bar = Some(b);
             // 默认选中「选择」工具（state 11）：既能满足 `state > ST_TOOL`
             // 进入画布编辑分支，又和第一次截图编辑一样是"选择模式"，
@@ -286,6 +285,7 @@ impl Pin {
                 }
             }
             self.resize_window();
+            self.sync_undo();
         }
     }
 
@@ -378,7 +378,8 @@ impl Pin {
     }
 
     fn sync_undo(&mut self) {
-        let ready = self.canvas.has_ready();
+        // 与 overlay 的 sync_undo_buttons 一致：把"擦除"也算进可撤销范围
+        let ready = self.canvas.has_undoable();
         let undo = self.canvas.has_undo_item();
         if let Some(b) = self.bar.as_mut() {
             b.set_enabled("undo", ready);
@@ -615,6 +616,7 @@ impl Handler for Pin {
                     }
                     if self.state > ST_TOOL || self.bar.is_some() {
                         self.canvas.on_mouse_release();
+                        self.sync_undo();
                         self.invalidate();
                     }
                     LRESULT(0)
@@ -852,7 +854,9 @@ impl Pin {
         }
 
         if self.state > ST_TOOL {
-            match self.canvas.on_mouse_move(ix, iy, true) {
+            // 与 overlay 一致：只有"选择"工具（11）才允许悬停显示移动光标，
+            // 其他绘制工具悬停时不出现移动光标。
+            match self.canvas.on_mouse_move(ix, iy, self.state == 11) {
                 Some(c) => self.cursor = c,
                 None => {
                     self.cursor = if self.state == 8 {
@@ -940,6 +944,12 @@ impl Pin {
         if self.state > ST_TOOL || self.bar.is_some() {
             let new_kind = self.current_new_kind();
             let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
+            // 与 overlay 一致：勾选子栏"笔画橡皮擦"才走对象擦除，否则是普通橡皮擦
+            self.canvas.erase_object = self.state == 10
+                && self
+                    .sub
+                    .as_ref()
+                    .map_or(false, |s| s.check_state("eraserObject"));
             match self.canvas.on_mouse_press(ix, iy, is_shift(), new_kind, style) {
                 CanvasAction::None => {}
                 CanvasAction::OpenText { shape, pos, text } => {
