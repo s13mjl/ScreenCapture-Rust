@@ -526,6 +526,40 @@ impl Canvas {
     }
 
     /// 生成目标图：背景 + 图形层（裁剪到 rect）
+    /// 把当前画布内容转成一份独立的 Canvas（用于钉图继续编辑）：
+    /// bg 按 mask 裁剪，仿真图形按 mask 平移，并重建马赛克块映射。
+    /// 这样钉图的继续编辑就能像第一次编辑那样选中/擦除/撤销这些标注。
+    pub fn extract_for_pin(&self, mask: &Rect) -> Canvas {
+        let bg = Bitmap::new(mask.w.max(1), mask.h.max(1));
+        self.bg.blit_to(bg.hdc, 0, 0, mask);
+        let mut out = Canvas::new(bg);
+        out.op_seq = self.op_seq;
+        out.shapes = self
+            .shapes
+            .iter()
+            .filter(|s| s.state != ST_UNDO)
+            .map(|s| {
+                let mut c = s.clone();
+                c.translate(-(mask.x as f32), -(mask.y as f32));
+                c
+            })
+            .collect();
+        // 马赛克：blocks 是按原画布坐标采样的，平移后需要在新 bg 上重建
+        let idxs: Vec<usize> = out
+            .shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == Kind::MosaicRect || s.kind == Kind::MosaicLine)
+            .map(|(i, _)| i)
+            .collect();
+        for i in idxs {
+            let b = out.build_mosaic();
+            out.shapes[i].blocks = Some(Box::new(b));
+        }
+        out.rebuild_board();
+        out
+    }
+
     pub fn target_image(&self, rect: &Rect) -> Bitmap {
         let out = Bitmap::new(rect.w.max(1), rect.h.max(1));
         self.bg.blit_to(out.hdc, 0, 0, rect);

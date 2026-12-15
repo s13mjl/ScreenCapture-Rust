@@ -98,6 +98,7 @@ pub fn number_reset_by(v: i32) {
 
 // ---------------------------------------------------------------- Shape
 
+#[derive(Clone)]
 pub struct Shape {
     pub kind: Kind,
     pub state: i32,
@@ -823,6 +824,32 @@ impl Shape {
                     self.press = (x, y);
                 }
             }
+        }
+    }
+
+    /// 平移整个图形（坐标平移 dx, dy）。用于把遮罩坐标的标注转成钉图坐标。
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.rect = self.rect.translated(dx, dy);
+        self.top_left = (self.top_left.0 + dx, self.top_left.1 + dy);
+        self.right_bottom = (self.right_bottom.0 + dx, self.right_bottom.1 + dy);
+        self.press = (self.press.0 + dx, self.press.1 + dy);
+        for p in self.arrow.iter_mut() {
+            *p = (p.0 + dx, p.1 + dy);
+        }
+        self.start_pos = (self.start_pos.0 + dx, self.start_pos.1 + dy);
+        self.end_pos = (self.end_pos.0 + dx, self.end_pos.1 + dy);
+        self.center = (self.center.0 + dx, self.center.1 + dy);
+        self.size_pos = (self.size_pos.0 + dx, self.size_pos.1 + dy);
+        self.arrow_pos = (self.arrow_pos.0 + dx, self.arrow_pos.1 + dy);
+        for p in self.pts.iter_mut() {
+            *p = (p.0 + dx, p.1 + dy);
+        }
+        for p in self.start_pts.iter_mut() {
+            *p = (p.0 + dx, p.1 + dy);
+        }
+        self.container = self.container.translated(dx as i32, dy as i32);
+        for d in self.draggers.iter_mut() {
+            *d = d.translated(dx as i32, dy as i32);
         }
     }
 

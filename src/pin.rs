@@ -50,11 +50,16 @@ pub struct Pin {
 }
 
 pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
-    let w = img.w;
-    let h = img.h;
+    create_canvas(pos, Canvas::new(img))
+}
+
+/// 用一个现成的 Canvas 创建钉图窗口（继续编辑时可保留标注对象）
+pub fn create_canvas(pos: Point, canvas: Canvas) -> Option<HWND> {
+    let w = canvas.bg.w;
+    let h = canvas.bg.h;
     let pin = Pin {
         hwnd: HWND::default(),
-        canvas: Canvas::new(img),
+        canvas,
         state: ST_START,
         scale_num: 1.0,
         init_w: w,
@@ -116,9 +121,11 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
 
 /// 从遮罩窗口钉住选区
 pub fn pin_from_overlay(ov: &mut crate::overlay::Overlay) {
-    let img = ov.canvas.target_image(&ov.mask);
+    // 不再只传扁平化图片：把标注对象（shapes）也继承过去，
+    // 这样钉图「继续编辑」能选择/擦除/撤销第一次编辑的内容。
+    let canvas = ov.canvas.extract_for_pin(&ov.mask);
     let pos = Point::new(ov.mask.x + ov.ox, ov.mask.y + ov.oy);
-    if create(pos, img).is_some() {
+    if create_canvas(pos, canvas).is_some() {
         unsafe {
             let _ = PostMessageW(
                 Some(ov.hwnd),

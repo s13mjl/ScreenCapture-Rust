@@ -815,6 +815,7 @@ pub fn line_height(font: &Font) -> f32 {
 
 // ---------------------------------------------------------------- 马赛克块
 
+#[derive(Clone)]
 pub struct BlockMap {
     pub block: i32,
     pub cols: i32,
