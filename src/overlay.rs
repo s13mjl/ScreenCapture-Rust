@@ -74,6 +74,8 @@ pub struct Overlay {
     trace: Vec<String>,
     /// 右键已按下、等待确认是单击（退出）还是双击（复制到剪贴板）
     rbtn_pending: bool,
+    /// 工具栏显示后还要脉冲重刷的次数（远程桌面/远程控制下画面传输可能丢帧）
+    bar_recheck_left: u8,
 }
 
 pub fn create() -> Option<HWND> {
@@ -136,6 +138,7 @@ impl Overlay {
             auto_visited: Vec::new(),
             trace: Vec::new(),
             rbtn_pending: false,
+            bar_recheck_left: 0,
         };
         let hwnd = Window::create(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -1209,6 +1212,14 @@ impl Overlay {
                 self.invalidate(self.pi_dirty);
                 self.pixel_info = true;
             }
+            // 工具栏已出现时只要鼠标在动就顺手把工具栏区域补刷一遍：
+            // 远程桌面/远程控制的画面刷新偶发丢失这一帧时，鼠标一动马上补上，
+            // 不再要求"必须悬停到工具栏所在位置"才触发 hover 重绘。
+            if self.state == ST_TOOL && self.bar_visible {
+                if let Some(b) = self.bar.as_ref() {
+                    self.invalidate(b.rect().adjusted(-2, -2, 2, 2));
+                }
+            }
             self.mask_move(x, y);
             window::apply_cursor(self.cursor);
         } else {
@@ -1560,7 +1571,9 @@ impl Overlay {
                         windows::Win32::Graphics::Gdi::RDW_INVALIDATE
                             | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
                     );
-                    // 兜底：同步重绘后如果这一帧被后续消息/合成吞掉，稍后再画一次
+                    // 兜底：远程桌面/远程控制下画面传输可能丢掉"工具栏刚出现"的那一帧，
+                    // 接下来 1 秒内反复补刷工具栏区域（每 120ms 一次，约 8 次）
+                    self.bar_recheck_left = 8;
                     let _ = SetTimer(Some(self.hwnd), TIMER_BAR_RECHECK, 150, None);
                 }
             } else {
@@ -1815,14 +1828,18 @@ impl Handler for Overlay {
                     if wp.0 == TIMER_BAR_RECHECK {
                         let _ = KillTimer(Some(hwnd), TIMER_BAR_RECHECK);
                         if self.state == ST_TOOL && self.bar_visible {
-                            self.invalidate_all();
-                            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-                                Some(hwnd),
-                                None,
-                                None,
-                                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                                    | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
-                            );
+                            // 只重刷工具栏区域（很小），避免整屏重画
+                            if let Some(b) = self.bar.as_ref() {
+                                let r = b.rect().adjusted(-2, -2, 2, 2);
+                                self.invalidate(r);
+                            }
+                            let _ = UpdateWindow(hwnd);
+                        }
+                        if self.bar_recheck_left > 0 {
+                            self.bar_recheck_left -= 1;
+                            if self.state == ST_TOOL && self.bar_visible {
+                                let _ = SetTimer(Some(hwnd), TIMER_BAR_RECHECK, 120, None);
+                            }
                         }
                         return LRESULT(0);
                     }
