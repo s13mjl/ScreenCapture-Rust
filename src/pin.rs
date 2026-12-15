@@ -886,30 +886,33 @@ impl Pin {
             }
             if let Some(sub) = self.sub.as_mut() {
                 let hk = sub.hit(x, y, Point::new(0, 0));
-                match hk {
-                    HoverKind::Check(i) => {
-                        if let Some(c) = sub.checks.get_mut(i) {
-                            c.checked = !c.checked;
+                if hk != HoverKind::None {
+                    match hk {
+                        HoverKind::Check(i) => {
+                            if let Some(c) = sub.checks.get_mut(i) {
+                                c.checked = !c.checked;
+                            }
                         }
-                    }
-                    HoverKind::Slider => {
-                        sub.set_slider_by_x(x, Point::new(0, 0));
-                        if let Some(sl) = sub.slider.as_mut() {
-                            sl.dragging = true;
+                        HoverKind::Slider => {
+                            sub.set_slider_by_x(x, Point::new(0, 0));
+                            if let Some(sl) = sub.slider.as_mut() {
+                                sl.dragging = true;
+                            }
                         }
-                    }
-                    HoverKind::Color(i) => {
-                        if let Some(c) = sub.color.as_mut() {
-                            c.selected = i;
+                        HoverKind::Color(i) => {
+                            if let Some(c) = sub.color.as_mut() {
+                                c.selected = i;
+                            }
                         }
+                        HoverKind::None => {}
                     }
-                    HoverKind::None => {}
+                    if hk == HoverKind::Slider {
+                        self.dragging = true;
+                    }
+                    self.invalidate();
+                    return;
                 }
-                if hk == HoverKind::Slider {
-                    self.dragging = true;
-                }
-                self.invalidate();
-                return;
+                // 点在子栏范围之外：不拦截，继续往下走（画布）
             }
         }
         if y > img_h {
