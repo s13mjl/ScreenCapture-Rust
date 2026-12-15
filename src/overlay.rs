@@ -1539,6 +1539,18 @@ impl Overlay {
                 self.show_bar();
                 self.sync_undo_buttons();
                 self.invalidate_all();
+                // 立即同步重绘：只 InvalidateRect 的话要等消息队列空闲才处理 WM_PAINT，
+                // 期间若鼠标还在动（WM_MOUSEMOVE 优先级更高）就被推迟，
+                // 表现为"框选完工具栏不显示，直到鼠标移到工具栏位置触发 hover 重绘才出现"。
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                        Some(self.hwnd),
+                        None,
+                        None,
+                        windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+                    );
+                }
             } else {
                 let old = self.cur_bounds();
                 self.canvas.on_mouse_release();
