@@ -446,12 +446,14 @@ impl Overlay {
                 self.invalidate(o.adjusted(-2, -2, 2, 2));
                 self.invalidate(r.adjusted(-2, -2, 2, 2));
             }
-            _ => {
-                if !was_visible {
-                    self.invalidate(r.adjusted(-2, -2, 2, 2));
-                }
-            }
+            _ => {}
         }
+        // 无论位置是否变化都重绘工具栏区域。之前只在"位置变了"或"首次可见"
+        // 时才 invalidate，若工具栏此前已存在且位置恰好相同、was_visible 又为
+        // true，就不会触发任何重绘 —— 表现为"框选后工具栏不出现，直到鼠标移动
+        // 触发自愈逻辑才显示"。
+        let _ = was_visible;
+        self.invalidate(r.adjusted(-2, -2, 2, 2));
     }
 
     fn confirm_bar_pos(&mut self) {
