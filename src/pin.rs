@@ -257,7 +257,7 @@ impl Pin {
             let mut b = MainBar::new(false);
             b.x = 0;
             b.y = self.img_h() + (4.0 * s) as i32;
-            b.set_enabled("pin", false);
+            // 注意：不要禁用 "pin" —— 它正是"结束编辑、回到钉图模式"的入口
             b.set_enabled("undo", false);
             b.set_enabled("redo", false);
             self.bar = Some(b);
@@ -347,7 +347,11 @@ impl Pin {
                     self.sync_undo();
                     self.invalidate();
                 }
-                "pin" => {}
+                "pin" => {
+                    // 结束编辑、回到钉图模式（工具栏收起，可拖动图片）
+                    self.reset_tool();
+                    self.invalidate();
+                }
                 "close" => crate::win32::app::quit(exit_code::CLOSE),
                 _ => {}
             },
@@ -919,7 +923,9 @@ impl Pin {
                 }
             }
             self.dragging = true;
-        } else {
+        } else if self.bar.is_none() {
+            // 只有在钉图模式（未展开工具栏）下才允许拖动图片；
+            // 编辑模式下按住图片不应把整张图拖走。
             self.press = Point::new(x, y);
             self.moving = true;
             self.dragging = true;
