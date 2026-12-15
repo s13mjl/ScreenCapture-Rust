@@ -157,7 +157,7 @@ impl Pin {
         let s = scale();
         let mut h = self.img_h();
         if let Some(bar) = self.bar.as_ref() {
-            h += (4.0 * s) as i32 + bar.h;
+            h = h.max(bar.y + bar.h);
             if let Some(sub) = self.sub.as_ref() {
                 h += (2.0 * s) as i32 + sub.h;
             }
@@ -268,8 +268,10 @@ impl Pin {
             }
             let s = scale();
             let mut b = MainBar::new(false);
-            b.x = 0;
-            b.y = self.img_h() + (4.0 * s) as i32;
+            // 与第一次编辑（overlay 的 confirm_bar_pos）对齐：
+            // 工具栏右边缘贴着选区（这里是整张图片）的右边缘，下方留 6px 间距。
+            b.x = (self.img_w() - b.w).max(0);
+            b.y = self.img_h() + (6.0 * s) as i32;
             // 注意：不要禁用 "pin" —— 它正是"结束编辑、回到钉图模式"的入口；
             // undo/redo 也不硬禁用，交给 sync_undo 按画布状态刷新（同 overlay）。
             self.bar = Some(b);
