@@ -314,7 +314,8 @@ impl Pin {
             // 进入画布编辑分支，又和第一次截图编辑一样是"选择模式"，
             // 不会一进来就默认为矩形工具。
             self.state = 11;
-            self.cursor = Cursor::SizeAll;
+            // 同 overlay：选中「选择」工具时是普通指针（Arrow），不是移动光标
+            self.cursor = Cursor::Arrow;
             if let Some(bb) = self.bar.as_mut() {
                 if let Some(pos) = bb.items.iter().position(|i| i.state == 11) {
                     bb.uncheck_all_except(pos);
@@ -350,8 +351,10 @@ impl Pin {
         match item.kind {
             ui::ItemKind::Check => {
                 let new_checked = !item.checked;
-                if self.sub.is_some() {
-                    self.sub = None;
+                // 同 overlay：关闭已有子工具条前先记下它的区域（供重绘清理）
+                let mut old_sub = None;
+                if let Some(sb) = self.sub.take() {
+                    old_sub = Some(sb.rect());
                 }
                 {
                     let b = self.bar.as_mut().unwrap();
@@ -359,17 +362,23 @@ impl Pin {
                     b.items[idx as usize].checked = new_checked;
                 }
                 if !new_checked {
+                    // 同 overlay：取消选中后回到十字光标（不是移动光标）
                     self.state = ST_TOOL;
-                    self.cursor = Cursor::SizeAll;
+                    self.cursor = Cursor::Cross;
+                    let _ = Tooltip::hide();
                     self.resize_window();
+                    let _ = old_sub;
                     return;
                 }
                 self.state = item.state;
-                self.cursor = if item.state == 8 {
-                    Cursor::IBeam
-                } else {
-                    Cursor::Cross
+                // 同 overlay：文本=IBeam、选择=Arrow（指针）、其余=Cross
+                self.cursor = match item.state {
+                    8 => Cursor::IBeam,
+                    11 => Cursor::Arrow,
+                    _ => Cursor::Cross,
                 };
+                let _ = Tooltip::hide();
+                let _ = old_sub;
                 let s = scale();
                 let bar_ref = self.bar.as_ref().unwrap();
                 let center = bar_ref.item_center_x(idx, Point::new(0, 0)) - bar_ref.x;
@@ -721,21 +730,7 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_LBUTTONUP => {
-                    let _ = ReleaseCapture();
-                    self.dragging = false;
-                    self.moving = false;
-                    if let Some(sb) = self.sub.as_mut() {
-                        if let Some(sl) = sb.slider.as_mut() {
-                            sl.dragging = false;
-                        }
-                    }
-                    if self.state > ST_TOOL || self.bar.is_some() {
-                        self.canvas.on_mouse_release();
-                        self.sync_undo();
-                        self.invalidate();
-                        // 同 overlay：画完 800ms 后清掉 hover 端点手柄
-                        self.set_hover_timer();
-                    }
+                    self.finish_drag();
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
@@ -895,6 +890,17 @@ impl Handler for Pin {
 
 impl Pin {
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        // 同 overlay：若仍认为在拖动、但左键其实已松开（抬起消息丢失），
+        // 先补一次松开处理，避免滑块/拖动状态卡住。
+        let slider_held = self
+            .sub
+            .as_ref()
+            .and_then(|sb| sb.slider)
+            .map(|sl| sl.dragging)
+            .unwrap_or(false);
+        if (self.dragging || slider_held) && !is_left_down() {
+            self.finish_drag();
+        }
         let s = scale();
 
         // 滑块拖动优先：按住后即使移出滑块也继续更新（原版 QSlider 行为）
@@ -985,18 +991,45 @@ impl Pin {
                 self.cursor = Cursor::Hand;
                 return;
             }
-            let mut hk = HoverKind::None;
             let mut changed = false;
+            let mut new_hk = HoverKind::None;
+            if let Some(sub) = self.sub.as_ref() {
+                new_hk = sub.hit(x, y, Point::new(0, 0));
+            }
             if let Some(sub) = self.sub.as_mut() {
-                hk = sub.hit(x, y, Point::new(0, 0));
-                if sub.hover_kind != hk {
-                    sub.hover_kind = hk;
+                if sub.hover_kind != new_hk {
+                    sub.hover_kind = new_hk;
                     changed = true;
                 }
             }
             if changed {
+                // 同 overlay：子栏悬停时按命中类型显示对应提示
+                match new_hk {
+                    HoverKind::Check(i) => {
+                        if let Some(sub) = self.sub.as_ref() {
+                            if let Some(c) = sub.checks.get(i) {
+                                let _ = ui::tooltip_for(c.name);
+                            }
+                        }
+                    }
+                    HoverKind::Color(i) => {
+                        let text = crate::lang::t(crate::app::lang(), ui::COLOR_NAMES[i]);
+                        let p = crate::win32::window::screen_cursor_pos();
+                        let _ = Tooltip::show(text, p.x, p.y);
+                    }
+                    HoverKind::Slider => {
+                        self.show_slider_tip(x);
+                    }
+                    HoverKind::None => {
+                        let _ = Tooltip::hide();
+                    }
+                }
                 self.invalidate();
+            } else if new_hk == HoverKind::Slider {
+                // 同 overlay：悬停在滑块上时持续跟随显示数值
+                self.show_slider_tip(x);
             }
+            let hk = new_hk;
             if hk != HoverKind::None {
                 self.cursor = Cursor::Hand;
                 return;
@@ -1050,8 +1083,29 @@ impl Pin {
                 }
             }
             self.invalidate();
+            // 同 overlay：移动鼠标时重置 800ms 悬停定时器
+            self.set_hover_timer();
         } else {
             self.cursor = Cursor::SizeAll;
+        }
+    }
+
+    /// 松开处理（WM_LBUTTONUP 与"消息丢失自愈"共用）
+    fn finish_drag(&mut self) {
+        let _ = unsafe { ReleaseCapture() };
+        self.dragging = false;
+        self.moving = false;
+        if let Some(sb) = self.sub.as_mut() {
+            if let Some(sl) = sb.slider.as_mut() {
+                sl.dragging = false;
+            }
+        }
+        if self.state > ST_TOOL || self.bar.is_some() {
+            self.canvas.on_mouse_release();
+            self.sync_undo();
+            self.invalidate();
+            // 同 overlay：画完 800ms 后清掉 hover 端点手柄
+            self.set_hover_timer();
         }
     }
 
@@ -1104,9 +1158,7 @@ impl Pin {
                         }
                         HoverKind::None => {}
                     }
-                    if hk == HoverKind::Slider {
-                        self.dragging = true;
-                    }
+                    // 同 overlay：滑块按下只置 slider.dragging，不置整体 dragging
                     self.invalidate();
                     return;
                 }
@@ -1141,6 +1193,7 @@ impl Pin {
                     self.open_text_editor(shape, pos, text);
                 }
             }
+            self.invalidate();
             self.dragging = true;
         } else if self.bar.is_none() {
             // 只有在钉图模式（未展开工具栏）下才允许拖动图片；
@@ -1226,6 +1279,10 @@ fn update_layered(hwnd: HWND, back: &Bitmap, x: i32, y: i32) {
         );
         let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
     }
+}
+
+fn is_left_down() -> bool {
+    unsafe { GetKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 fn is_shift() -> bool {
