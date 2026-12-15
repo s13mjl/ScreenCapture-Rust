@@ -68,7 +68,7 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         back: None,
     };
     let hwnd = Window::create(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
         WS_POPUP,
         RECT {
             left: pos.x,
@@ -84,6 +84,14 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         return None;
     }
     unsafe {
+        // 品红(255,0,255) 作为透明色键：图片之外的区域（工具栏周围）不画底色，
+        // 直接透出桌面，而不是一片白。
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0x00FF_00FF),
+            0,
+            windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY,
+        );
         // 与原版一致：扩展 1px 边框，让系统画出细边和阴影
         let margins = windows::Win32::UI::Controls::MARGINS {
             cxLeftWidth: 1,
@@ -140,6 +148,20 @@ impl Pin {
         (self.init_h as f32 * self.scale_num) as i32
     }
 
+    /// 窗口所需宽度：至少等于图片宽度，但要能容纳工具栏/子工具栏
+    /// （原来直接用 img_w()，图片较窄时工具栏右侧会被窗口裁掉 —— 就是
+    /// 用户看到的"显示不完整"，tooltip 同理）。
+    fn total_w(&self) -> i32 {
+        let mut w = self.img_w();
+        if let Some(bar) = self.bar.as_ref() {
+            w = w.max(bar.x + bar.w);
+        }
+        if let Some(sub) = self.sub.as_ref() {
+            w = w.max(sub.x + sub.w);
+        }
+        w.max(1)
+    }
+
     fn total_h(&self) -> i32 {
         let s = scale();
         let mut h = self.img_h();
@@ -161,7 +183,7 @@ impl Pin {
                 None,
                 rc.left,
                 rc.top,
-                self.img_w().max(1),
+                self.total_w().max(1),
                 self.total_h().max(1),
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
@@ -468,7 +490,8 @@ impl Handler for Pin {
                         Some(b) if b.w == cw && b.h == chh => b,
                         _ => Bitmap::new(cw, chh),
                     };
-                    back.fill(0xFFFF_FFFF);
+                    // 透明键色（品红）：未绘制区域透出桌面
+                    back.fill(0xFFFF_00FF);
 
                     let img_w = self.img_w();
                     let img_h = self.img_h();
@@ -483,19 +506,6 @@ impl Handler for Pin {
                         self.canvas.paint(&g);
                         g.reset_world();
                         g.reset_clip();
-
-                        // 图片之外的工具栏区域：铺独立底色 + 一条分隔线。
-                        // 之前整窗都是纯白、工具栏紧贴图片下沿，视觉上像是"浮在
-                        // 图片上面"；这里明确区分出"工具栏区"在图片之外。
-                        if self.bar.is_some() {
-                            let s = scale();
-                            let gap = (chh - img_h).max(1);
-                            g.fill_rect(0xFFF5_F5F5, &Rect::new(0, img_h, cw, gap));
-                            g.fill_rect(
-                                0xFFDC_DCDC,
-                                &Rect::new(0, img_h, cw, (1.0 * s).round().max(1.0) as i32),
-                            );
-                        }
 
                         // 缩放比例
                         if self.scale_num != 1.0 {
