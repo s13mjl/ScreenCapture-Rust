@@ -68,7 +68,7 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         back: None,
     };
     let hwnd = Window::create(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         WS_POPUP,
         RECT {
             left: pos.x,
@@ -84,16 +84,15 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         return None;
     }
     unsafe {
-        // 品红(255,0,255) 作为透明色键：图片之外的区域（工具栏周围）不画底色，
-        // 直接透出桌面，而不是一片白。
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
-            hwnd,
-            windows::Win32::Foundation::COLORREF(0x00FF_00FF),
-            0,
-            windows::Win32::UI::WindowsAndMessaging::LWA_COLORKEY,
-        );
-        // 注意：这里不能再做 DwmExtendFrameIntoClientArea —— 它会让窗口改由 DWM
-        // 合成，从而盖掉 WS_EX_LAYERED + 色键的透明效果（工具栏区域又会变白）。
+        // 恢复 DWM 边框扩展（圆角 + 阴影）。之前为做色键透明删掉它导致圆角变方角，
+        // 现已回滚：透明方案（色键）与 DWM 圆角不可兼得，优先保留原有的圆角外观。
+        let margins = windows::Win32::UI::Controls::MARGINS {
+            cxLeftWidth: 1,
+            cxRightWidth: 1,
+            cyTopHeight: 1,
+            cyBottomHeight: 1,
+        };
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
         let policy: i32 = 2; // DWMNCRP_ENABLED
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
@@ -488,8 +487,7 @@ impl Handler for Pin {
                         Some(b) if b.w == cw && b.h == chh => b,
                         _ => Bitmap::new(cw, chh),
                     };
-                    // 透明键色（品红）：未绘制区域透出桌面
-                    back.fill(0xFFFF_00FF);
+                    back.fill(0xFFFF_FFFF);
 
                     let img_w = self.img_w();
                     let img_h = self.img_h();
@@ -927,7 +925,7 @@ impl Pin {
         //    （点已有图形可移动）。
         // 之前只看 `state > ST_TOOL`，一旦取消选中工具（state 回到 ST_TOOL）
         // 就会落进 else 分支、什么都不做，看起来就是"选了工具也画不了"。
-        if self.state > ST_TOOL || self.bar.is_some() {
+        if self.state > ST_TOOL {
             let new_kind = self.current_new_kind();
             let style = new_kind.map(|k| self.style_for(k)).unwrap_or_default();
             match self.canvas.on_mouse_press(ix, iy, is_shift(), new_kind, style) {
