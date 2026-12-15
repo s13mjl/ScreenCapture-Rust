@@ -278,7 +278,10 @@ impl Pin {
                 let kx = sb.x + sl.knob_x() as i32 - (10.0 * s) as i32;
                 let ky = sb.y - (30.0 * s) as i32;
                 let _ = x;
-                let _ = Tooltip::show_at(&text, kx, ky);
+                // Tooltip::show_at 用的是屏幕坐标（Tooltip::paint 再减回窗口原点），
+                // 这里要加上窗口左上角的屏幕位置，否则提示会跑偏/看不见。
+                let (wx, wy) = self.client_origin();
+                let _ = Tooltip::show_at(&text, kx + wx, ky + wy);
             }
         }
     }
@@ -687,7 +690,8 @@ impl Handler for Pin {
                         if let Some(sb) = self.sub.as_ref() {
                             sb.paint(&g, Point::new(0, 0));
                         }
-                        Tooltip::clamp_within(cw, chh);
+                        // TIP_RECT 是屏幕坐标：把提示夹在窗口的屏幕矩形内
+                        Tooltip::clamp_within_screen(wr.left, wr.top, wr.right, wr.bottom);
                         Tooltip::paint(&g, wr.left, wr.top);
                     }
                     let _ = EndPaint(hwnd, &ps);
@@ -958,7 +962,7 @@ impl Pin {
                 self.invalidate();
             }
             // 悬停在右上角按钮（继续编辑 / 关闭）上时用普通光标（箭头），
-            // 不能沿用“移动图片”的 SizeAll。
+            // 不能沿用"移动图片"的 SizeAll。
             self.cursor = Cursor::Arrow;
             return;
         } else if self.btns_hover != -1 {

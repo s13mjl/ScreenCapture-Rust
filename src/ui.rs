@@ -953,6 +953,24 @@ impl Tooltip {
         Self::set(text, sx + (12.0 * s) as i32, sy + (16.0 * s) as i32)
     }
 
+    /// 把提示框限制在给定的**屏幕矩形**内（TIP_RECT 是屏幕坐标）。
+    pub fn clamp_within_screen(l: i32, t: i32, r: i32, b: i32) {
+        unsafe {
+            let rr = *std::ptr::addr_of!(TIP_RECT);
+            if rr.is_empty() {
+                return;
+            }
+            let mut nr = rr;
+            if nr.x + nr.w > r {
+                nr.x = (r - nr.w).max(l);
+            }
+            if nr.y + nr.h > b {
+                nr.y = (b - nr.h).max(t);
+            }
+            *std::ptr::addr_of_mut!(TIP_RECT) = nr;
+        }
+    }
+
     /// 把提示框限制在窗口内：鼠标靠近右/下边缘时，提示会伸出窗口被裁掉。
     pub fn clamp_within(w: i32, h: i32) {
         unsafe {
