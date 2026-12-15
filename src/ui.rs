@@ -953,6 +953,24 @@ impl Tooltip {
         Self::set(text, sx + (12.0 * s) as i32, sy + (16.0 * s) as i32)
     }
 
+    /// 把提示框限制在窗口内：鼠标靠近右/下边缘时，提示会伸出窗口被裁掉。
+    pub fn clamp_within(w: i32, h: i32) {
+        unsafe {
+            let r = *std::ptr::addr_of!(TIP_RECT);
+            if r.is_empty() {
+                return;
+            }
+            let mut nr = r;
+            if nr.x + nr.w > w {
+                nr.x = (w - nr.w).max(0);
+            }
+            if nr.y + nr.h > h {
+                nr.y = (h - nr.h).max(0);
+            }
+            *std::ptr::addr_of_mut!(TIP_RECT) = nr;
+        }
+    }
+
     pub fn show_at(text: &str, sx: i32, sy: i32) -> Rect {
         if text.is_empty() {
             return Self::hide();

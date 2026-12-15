@@ -68,7 +68,7 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         back: None,
     };
     let hwnd = Window::create(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
         WS_POPUP,
         RECT {
             left: pos.x,
@@ -84,15 +84,9 @@ pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
         return None;
     }
     unsafe {
-        // 恢复 DWM 边框扩展（圆角 + 阴影）。之前为做色键透明删掉它导致圆角变方角，
-        // 现已回滚：透明方案（色键）与 DWM 圆角不可兼得，优先保留原有的圆角外观。
-        let margins = windows::Win32::UI::Controls::MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
-        };
-        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // 这里不再用 DwmExtendFrameIntoClientArea —— 它会让 DWM 接管合成，
+        // 与 WS_EX_LAYERED + UpdateLayeredWindow 的逐像素透明冲突。
+        // 圆角改为自绘：paint 末尾把窗口四角的像素 alpha 清 0。
         let policy: i32 = 2; // DWMNCRP_ENABLED
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
@@ -475,7 +469,7 @@ impl Handler for Pin {
                 WM_ERASEBKGND => LRESULT(1),
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let _hdc = BeginPaint(hwnd, &mut ps);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     let (cw, chh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
@@ -487,7 +481,8 @@ impl Handler for Pin {
                         Some(b) if b.w == cw && b.h == chh => b,
                         _ => Bitmap::new(cw, chh),
                     };
-                    back.fill(0xFFFF_FFFF);
+                    // 全透明底：图片之外（工具栏周围）不绘制 → 透出桌面
+                    back.fill(0x0000_0000);
 
                     let img_w = self.img_w();
                     let img_h = self.img_h();
@@ -568,11 +563,15 @@ impl Handler for Pin {
                         if let Some(sb) = self.sub.as_ref() {
                             sb.paint(&g, Point::new(0, 0));
                         }
+                        Tooltip::clamp_within(cw, chh);
                         Tooltip::paint(&g, wr.left, wr.top);
                     }
-                    back.blit_to(hdc, 0, 0, &Rect::new(0, 0, cw, chh));
-                    self.back = Some(back);
                     let _ = EndPaint(hwnd, &ps);
+                    // 圆角（自绘）+ 预乘 alpha → UpdateLayeredWindow 上屏
+                    apply_round_corners(&mut back);
+                    premultiply(&mut back);
+                    update_layered(hwnd, &back, wr.left, wr.top);
+                    self.back = Some(back);
                     LRESULT(0)
                 }
                 WM_MOUSEMOVE => {
@@ -945,6 +944,82 @@ impl Pin {
             self.moving = true;
             self.dragging = true;
         }
+    }
+}
+
+/// 自绘圆角：把窗口四角在圆外的像素 alpha 清 0。
+/// （不用 DwmExtendFrameIntoClientArea —— 它与逐像素透明冲突）
+fn apply_round_corners(back: &mut Bitmap) {
+    let r = (8.0 * scale()).round() as i32;
+    if r <= 0 {
+        return;
+    }
+    let (w, h) = (back.w, back.h);
+    let r = r.min(w).min(h);
+    if r <= 0 {
+        return;
+    }
+    let px = back.pixels_mut();
+    for y in 0..r {
+        for x in 0..r {
+            let dx = r - x;
+            let dy = r - y;
+            if dx * dx + dy * dy > r * r {
+                px[(y * w + x) as usize] = 0;
+                px[(y * w + (w - 1 - x)) as usize] = 0;
+                px[((h - 1 - y) * w + x) as usize] = 0;
+                px[((h - 1 - y) * w + (w - 1 - x)) as usize] = 0;
+            }
+        }
+    }
+}
+
+/// UpdateLayeredWindow 要求预乘 alpha；GDI+ 画出来的是直通 alpha，这里转换。
+fn premultiply(back: &mut Bitmap) {
+    for p in back.pixels_mut().iter_mut() {
+        let a = (*p >> 24) & 0xFF;
+        if a == 0 {
+            *p = 0;
+        } else if a < 255 {
+            let r = (*p >> 16) & 0xFF;
+            let g = (*p >> 8) & 0xFF;
+            let b = *p & 0xFF;
+            *p = (a << 24)
+                | ((r * a / 255) << 16)
+                | ((g * a / 255) << 8)
+                | (b * a / 255);
+        }
+    }
+}
+
+/// 用 UpdateLayeredWindow 把带 alpha 的位图上屏（逐像素透明）。
+fn update_layered(hwnd: HWND, back: &Bitmap, x: i32, y: i32) {
+    unsafe {
+        let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
+        let pt_dst = windows::Win32::Foundation::POINT { x, y };
+        let sz = windows::Win32::Foundation::SIZE {
+            cx: back.w,
+            cy: back.h,
+        };
+        let pt_src = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: 1, // AC_SRC_ALPHA
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            Some(&pt_dst),
+            Some(&sz),
+            Some(back.hdc),
+            Some(&pt_src),
+            windows::Win32::Foundation::COLORREF(0),
+            Some(&blend),
+            windows::Win32::UI::WindowsAndMessaging::ULW_ALPHA,
+        );
+        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
     }
 }
 
