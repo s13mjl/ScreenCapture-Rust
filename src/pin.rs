@@ -274,11 +274,17 @@ impl Pin {
             b.set_enabled("undo", false);
             b.set_enabled("redo", false);
             self.bar = Some(b);
-            // 必须切到 > ST_TOOL 的状态，on_lbutton_down 里才走"画布编辑"分支
-            // （判断条件是 `state > ST_TOOL`）。ST_TOOL 本身仍会落进"拖动窗口"
-            // 分支，所以这里用 ST_TOOL + 1（= 3，对应矩形工具）。
-            self.state = ST_TOOL + 1;
-            self.cursor = Cursor::Cross;
+            // 默认选中「选择」工具（state 11）：既能满足 `state > ST_TOOL`
+            // 进入画布编辑分支，又和第一次截图编辑一样是"选择模式"，
+            // 不会一进来就默认为矩形工具。
+            self.state = 11;
+            self.cursor = Cursor::SizeAll;
+            if let Some(bb) = self.bar.as_mut() {
+                if let Some(pos) = bb.items.iter().position(|i| i.state == 11) {
+                    bb.uncheck_all_except(pos);
+                    bb.items[pos].checked = true;
+                }
+            }
             self.resize_window();
         }
     }
