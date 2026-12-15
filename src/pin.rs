@@ -567,8 +567,12 @@ impl Handler for Pin {
                         Tooltip::paint(&g, wr.left, wr.top);
                     }
                     let _ = EndPaint(hwnd, &ps);
-                    // 圆角（自绘）+ 预乘 alpha → UpdateLayeredWindow 上屏
-                    apply_round_corners(&mut back);
+                    // 圆角（自绘）+ 预乘 alpha → UpdateLayeredWindow 上屏。
+                    // 只有"钉图模式"（没展开工具栏）才保留圆角；
+                    // 编辑态是方角（与 overlay 的编辑界面一致）。
+                    if self.bar.is_none() {
+                        apply_round_corners(&mut back);
+                    }
                     premultiply(&mut back);
                     update_layered(hwnd, &back, wr.left, wr.top);
                     self.back = Some(back);
