@@ -759,14 +759,14 @@ impl SubBar {
             p.add_line(x + w - 0.5, y + 5.0 * s, x + w - 0.5, y + h - 4.0);
             p.add_line(x + w - 0.5, y + h - 4.0, x + 0.5, y + h - 4.0);
         } else {
-            // 子栏在主栏上方：三角翻到下面，朝下指向主栏
+            // 子栏在主栏上方：三角翻到底边，朝下指向主栏
             let ty = y + h - 5.0 * s;
-            p.add_line(x + 0.5, y + 4.0, tx - tri, y + 4.0);
-            p.add_line(tx - tri, y + 4.0, tx, y + h);
-            p.add_line(tx, y + h, tx + tri, y + 4.0);
-            p.add_line(tx + tri, y + 4.0, x + w - 0.5, y + 4.0);
-            p.add_line(x + w - 0.5, y + 4.0, x + w - 0.5, ty);
-            p.add_line(x + w - 0.5, ty, x + 0.5, ty);
+            p.add_line(x + 0.5, y + 4.0, x + w - 0.5, y + 4.0); // 顶边
+            p.add_line(x + w - 0.5, y + 4.0, x + w - 0.5, ty);   // 右边
+            p.add_line(x + w - 0.5, ty, tx + tri, ty);           // 底边右段
+            p.add_line(tx + tri, ty, tx, y + h);                 // 三角向下
+            p.add_line(tx, y + h, tx - tri, ty);                 // 三角向下（回）
+            p.add_line(tx - tri, ty, x + 0.5, ty);               // 底边左段
         }
         p.close_figure();
         g.fill_path(0xFFFF_FFFF, &p);
