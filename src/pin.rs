@@ -47,6 +47,8 @@ pub struct Pin {
     hover_timer_on: bool,
     /// 右键挂起（同 overlay：等双击间隔判断单击/双击）
     rbtn_pending: bool,
+    /// 各工具二级子栏的选项快照（切走再切回同一工具时恢复上次的选项）
+    sub_states: Vec<(i32, ui::SubBarState)>,
 }
 
 pub fn create(pos: Point, img: Bitmap) -> Option<HWND> {
@@ -77,6 +79,7 @@ pub fn create_canvas(pos: Point, canvas: Canvas) -> Option<HWND> {
         back: None,
         hover_timer_on: false,
         rbtn_pending: false,
+        sub_states: Vec::new(),
     };
     let hwnd = Window::create(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
@@ -300,10 +303,23 @@ impl Pin {
         }
     }
 
+    /// 把当前子栏的选项快照按 tool_state 存起来（同 overlay）
+    fn save_sub_state(&mut self) {
+        if let Some(sb) = self.sub.take() {
+            let snap = sb.snapshot();
+            let ts = sb.tool_state;
+            if let Some(e) = self.sub_states.iter_mut().find(|(s, _)| *s == ts) {
+                e.1 = snap;
+            } else {
+                self.sub_states.push((ts, snap));
+            }
+        }
+    }
+
     fn reset_tool(&mut self) {
         if self.bar.is_some() {
+            self.save_sub_state();
             self.bar = None;
-            self.sub = None;
             self.cursor = Cursor::SizeAll;
             self.state = ST_START;
             self.resize_window();
@@ -361,11 +377,8 @@ impl Pin {
         match item.kind {
             ui::ItemKind::Check => {
                 let new_checked = !item.checked;
-                // 同 overlay：关闭已有子工具条前先记下它的区域（供重绘清理）
-                let mut old_sub = None;
-                if let Some(sb) = self.sub.take() {
-                    old_sub = Some(sb.rect());
-                }
+                // 同 overlay：关闭旧子栏前先存下它的选项快照，切回来时恢复
+                self.save_sub_state();
                 {
                     let b = self.bar.as_mut().unwrap();
                     b.uncheck_all_except(idx as usize);
@@ -377,7 +390,6 @@ impl Pin {
                     self.cursor = Cursor::Cross;
                     let _ = Tooltip::hide();
                     self.resize_window();
-                    let _ = old_sub;
                     return;
                 }
                 self.state = item.state;
@@ -388,7 +400,6 @@ impl Pin {
                     _ => Cursor::Cross,
                 };
                 let _ = Tooltip::hide();
-                let _ = old_sub;
                 let s = scale();
                 let bar_ref = self.bar.as_ref().unwrap();
                 let center = bar_ref.item_center_x(idx, Point::new(0, 0)) - bar_ref.x;
@@ -396,6 +407,10 @@ impl Pin {
                 let bar_h = bar_ref.h;
                 let bar_x = bar_ref.x;
                 if let Some(mut sb) = SubBar::new(item.state, None) {
+                    // 恢复该工具上次的二级选项（填充/粗体斜体/笔画橡皮擦/粗细/颜色…）
+                    if let Some((_, snap)) = self.sub_states.iter().find(|(ts, _)| *ts == item.state) {
+                        sb.apply_snapshot(snap);
+                    }
                     let mut x = bar_x;
                     if center > sb.w {
                         x = bar_x + center - sb.w / 2;
@@ -775,8 +790,8 @@ impl Handler for Pin {
                 WM_MOUSEWHEEL => {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     if self.bar.is_some() {
+                        self.save_sub_state();
                         self.bar = None;
-                        self.sub = None;
                         self.state = ST_START;
                         self.cursor = Cursor::SizeAll;
                     }

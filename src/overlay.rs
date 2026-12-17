@@ -76,6 +76,10 @@ pub struct Overlay {
     rbtn_pending: bool,
     /// 工具栏显示后还要脉冲重刷的次数（远程桌面/远程控制下画面传输可能丢帧）
     bar_recheck_left: u8,
+    /// 各工具二级子栏的选项快照（切走再切回同一工具时恢复上次的选项）
+    sub_states: Vec<(i32, ui::SubBarState)>,
+    /// 选择模式下正在拖动选区（移动/缩放选区，而不是拖图形）
+    mask_dragging: bool,
 }
 
 pub fn create() -> Option<HWND> {
@@ -139,6 +143,8 @@ impl Overlay {
             trace: Vec::new(),
             rbtn_pending: false,
             bar_recheck_left: 0,
+            sub_states: Vec::new(),
+            mask_dragging: false,
         };
         let hwnd = Window::create(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -312,7 +318,7 @@ impl Overlay {
             self.mask
                 .set_coords(self.pos_press.x, self.pos_press.y, x, y);
             self.invalidate_mask_change(old);
-        } else if self.state == ST_TOOL {
+        } else if self.state == ST_TOOL || self.state == 11 {
             if self.mouse_state == 0 {
                 self.move_mask_rect(x, y);
             } else {
@@ -525,10 +531,7 @@ impl Overlay {
             let r = b.rect().adjusted(-2, -2, 2, 2);
             self.invalidate(r);
         }
-        if let Some(sb) = self.sub.take() {
-            let r = sb.rect().adjusted(-2, -2, 2, 2);
-            self.invalidate(r);
-        }
+        self.save_sub_state();
         self.hide_tip();
     }
 
@@ -560,11 +563,8 @@ impl Overlay {
         match item.kind {
             ui::ItemKind::Check => {
                 let new_checked = !item.checked;
-                // 关闭已有子工具条
-                if let Some(sb) = self.sub.take() {
-                    let r = sb.rect();
-                    self.invalidate(r);
-                }
+                // 关闭已有子工具条（先把选项快照存下来，切回来时恢复）
+                self.save_sub_state();
                 {
                     let b = self.bar.as_mut().unwrap();
                     b.uncheck_all_except(idx as usize);
@@ -630,11 +630,30 @@ impl Overlay {
         }
     }
 
+    /// 把当前子栏的选项快照按 tool_state 存起来
+    fn save_sub_state(&mut self) {
+        if let Some(sb) = self.sub.take() {
+            let r = sb.rect().adjusted(-2, -2, 2, 2);
+            self.invalidate(r);
+            let snap = sb.snapshot();
+            let ts = sb.tool_state;
+            if let Some(e) = self.sub_states.iter_mut().find(|(s, _)| *s == ts) {
+                e.1 = snap;
+            } else {
+                self.sub_states.push((ts, snap));
+            }
+        }
+    }
+
     fn open_sub_bar(&mut self, tool_state: i32) {
         let s = self.scale_s;
         let Some(mut sb) = SubBar::new(tool_state, None) else {
             return;
         };
+        // 恢复该工具上次的二级选项（填充/粗体斜体/笔画橡皮擦/粗细/颜色…）
+        if let Some((_, snap)) = self.sub_states.iter().find(|(ts, _)| *ts == tool_state) {
+            sb.apply_snapshot(snap);
+        }
         let bar = self.bar.as_ref().unwrap();
         let bx = bar.x;
         let by = bar.y + bar.h + (2.0 * s) as i32;
@@ -642,12 +661,27 @@ impl Overlay {
         let mut x = bx;
         if center > sb.w {
             x = bx + center - sb.w / 2;
-            sb.triangle_x = sb.w / 2;
-        } else {
-            sb.triangle_x = center;
         }
         sb.x = x;
         sb.y = by;
+        // 防出屏：全屏选区 / 选区贴屏幕底时主栏会贴底，子栏按"主栏下方"算
+        // 就落到屏幕外点不到了 → 下面放不下就翻到主栏上方
+        if sb.y + sb.h > self.h {
+            sb.y = bar.y - sb.h - (2.0 * s) as i32;
+            sb.above = true;
+            if sb.y < 0 {
+                sb.y = 0;
+            }
+        }
+        if sb.x + sb.w > self.w {
+            sb.x = (self.w - sb.w).max(0);
+        }
+        if sb.x < 0 {
+            sb.x = 0;
+        }
+        // 三角指针对准被选按钮的中心，并夹在子栏范围内
+        let tri = ((bar.x + center) - sb.x).clamp((8.0 * s) as i32, (sb.w - (8.0 * s) as i32).max(1));
+        sb.triangle_x = tri;
         self.sub = Some(sb);
     }
 
@@ -1165,7 +1199,7 @@ impl Overlay {
 
         // 左键拖动
         if self.dragging {
-            if self.state <= ST_TOOL {
+            if self.state <= ST_TOOL || self.mask_dragging {
                 self.mask_drag(x, y);
             } else {
                 let old = self.cur_bounds();
@@ -1231,13 +1265,19 @@ impl Overlay {
                     window::apply_cursor(c);
                 }
                 None => {
-                    let c = if self.state == 8 {
-                        Cursor::IBeam
+                    if self.state == 11 {
+                        // 选择模式：没有悬停在图形上 → 按选区边界显示缩放/移动光标
+                        self.change_mouse_state(x, y);
+                        window::apply_cursor(self.cursor);
                     } else {
-                        Cursor::Cross
-                    };
-                    self.cursor = c;
-                    window::apply_cursor(c);
+                        let c = if self.state == 8 {
+                            Cursor::IBeam
+                        } else {
+                            Cursor::Cross
+                        };
+                        self.cursor = c;
+                        window::apply_cursor(c);
+                    }
                 }
             }
             self.invalidate(old.union(&self.hover_bounds()));
@@ -1522,6 +1562,16 @@ impl Overlay {
             }
             self.invalidate(old);
             self.invalidate_all();
+            if self.state == 11 && self.canvas.cur.is_none() {
+                // 选择模式下没有点到图形 → 允许调整所截选区：
+                // 边缘/角 = 改大小；内部 = 移动（同 ST_TOOL 的手感）
+                self.change_mouse_state(x, y);
+                self.mask_dragging = true;
+                self.pos_press = Point::new(x, y);
+                if self.bar_visible {
+                    self.hide_bar();
+                }
+            }
             self.dragging = true;
         }
     }
@@ -1576,6 +1626,14 @@ impl Overlay {
                     self.bar_recheck_left = 8;
                     let _ = SetTimer(Some(self.hwnd), TIMER_BAR_RECHECK, 150, None);
                 }
+            } else if self.mask_dragging {
+                self.mask_dragging = false;
+                self.mask = self.mask.normalized();
+                self.mouse_state = 0;
+                // 选区变了 → 工具条跟着重新定位并显示
+                self.show_bar();
+                self.sync_undo_buttons();
+                self.invalidate_all();
             } else {
                 let old = self.cur_bounds();
                 self.canvas.on_mouse_release();

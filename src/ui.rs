@@ -416,6 +416,8 @@ pub struct SubBar {
     pub hover: i32,
     pub hover_kind: HoverKind,
     pub tool_state: i32,
+    /// 子栏是否被翻到主栏上方显示（全屏/选区贴底时，避免子栏落到屏幕外）
+    pub above: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,6 +665,7 @@ impl SubBar {
             hover: -1,
             hover_kind: HoverKind::None,
             tool_state,
+            above: false,
         })
     }
 
@@ -748,12 +751,23 @@ impl SubBar {
         let h = r.h as f32;
         let tx = self.x as f32 + self.triangle_x as f32 + origin.x as f32;
         let tri = 4.0 * s;
-        p.add_line(x + 0.5, y + 5.0 * s, tx - tri, y + 5.0 * s);
-        p.add_line(tx - tri, y + 5.0 * s, tx, y);
-        p.add_line(tx, y, tx + tri, y + 5.0 * s);
-        p.add_line(tx + tri, y + 5.0 * s, x + w - 0.5, y + 5.0 * s);
-        p.add_line(x + w - 0.5, y + 5.0 * s, x + w - 0.5, y + h - 4.0);
-        p.add_line(x + w - 0.5, y + h - 4.0, x + 0.5, y + h - 4.0);
+        if !self.above {
+            p.add_line(x + 0.5, y + 5.0 * s, tx - tri, y + 5.0 * s);
+            p.add_line(tx - tri, y + 5.0 * s, tx, y);
+            p.add_line(tx, y, tx + tri, y + 5.0 * s);
+            p.add_line(tx + tri, y + 5.0 * s, x + w - 0.5, y + 5.0 * s);
+            p.add_line(x + w - 0.5, y + 5.0 * s, x + w - 0.5, y + h - 4.0);
+            p.add_line(x + w - 0.5, y + h - 4.0, x + 0.5, y + h - 4.0);
+        } else {
+            // 子栏在主栏上方：三角翻到下面，朝下指向主栏
+            let ty = y + h - 5.0 * s;
+            p.add_line(x + 0.5, y + 4.0, tx - tri, y + 4.0);
+            p.add_line(tx - tri, y + 4.0, tx, y + h);
+            p.add_line(tx, y + h, tx + tri, y + 4.0);
+            p.add_line(tx + tri, y + 4.0, x + w - 0.5, y + 4.0);
+            p.add_line(x + w - 0.5, y + 4.0, x + w - 0.5, ty);
+            p.add_line(x + w - 0.5, ty, x + 0.5, ty);
+        }
         p.close_figure();
         g.fill_path(0xFFFF_FFFF, &p);
         let pen = Pen::new(BORDER_BLUE, 1.0 * s);
@@ -1081,5 +1095,44 @@ mod icon_probe {
         }
         drop(g);
         let _ = crate::win32::gdi::save_png(&path, &bmp, 100);
+    }
+}
+
+// ---------------------------------------------------------------- 子工具条状态记忆
+
+/// 子工具条选项快照：切到别的工具再切回来时，恢复上次的勾选/粗细/颜色
+/// （填充矩形/椭圆、粗体/斜体、笔画橡皮擦 等）。
+#[derive(Clone, Default)]
+pub struct SubBarState {
+    pub checks: Vec<(&'static str, bool)>,
+    pub slider: Option<i32>,
+    pub color: Option<usize>,
+}
+
+impl SubBar {
+    pub fn snapshot(&self) -> SubBarState {
+        SubBarState {
+            checks: self.checks.iter().map(|c| (c.name, c.checked)).collect(),
+            slider: self.slider.map(|s| s.value),
+            color: self.color.map(|c| c.selected),
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, st: &SubBarState) {
+        for c in self.checks.iter_mut() {
+            if let Some((_, v)) = st.checks.iter().find(|(n, _)| *n == c.name) {
+                c.checked = *v;
+            }
+        }
+        if let Some(sl) = self.slider.as_mut() {
+            if let Some(v) = st.slider {
+                sl.value = v.clamp(sl.min, sl.max);
+            }
+        }
+        if let Some(cp) = self.color.as_mut() {
+            if let Some(v) = st.color {
+                cp.selected = v.min(7);
+            }
+        }
     }
 }
