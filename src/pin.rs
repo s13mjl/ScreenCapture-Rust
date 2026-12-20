@@ -636,26 +636,43 @@ impl Handler for Pin {
                         g.reset_world();
                         g.reset_clip();
 
-                        // 文本编辑光标（文本本体已是画布图形，由 canvas.paint 画出；
-                        // 这里只画插入符，坐标= 容器 + 内边距 + caret - 窗口原点）
+                        // 文本编辑：选区高亮 + 插入光标（文本本体已是画布图形，
+                        // 由 canvas.paint 画出；这里按 GDI+ 度量自绘选区与插入符）
                         if let Some(ed) = self.editor.as_ref() {
                             let s2 = scale();
                             let pad = (3.0 * s2).round() as i32;
-                            if !self.caret_on {
-                                // 闪烁灭相：这次不画光标
-                            } else if let Some(cp) = ed.caret_pos() {
-                                let r0 = ed.container_rect();
-                                let (wx, wy) = self.client_origin();
-                                let cx = r0.x + pad + cp.x - wx;
-                                let cy = r0.y + pad + cp.y - wy;
-                                let caret_h = (ed.font_px * 1.25).round() as i32;
+                            let sc = self.scale_num.max(0.01);
+                            let r0 = ed.container_rect();
+                            let (wx, wy) = self.client_origin();
+                            // 画布里的文字在 image 坐标 (container + pad, container + pad - 1)
+                            // 经 world-scale 放大到设备坐标（同 sync_editor_to_canvas 的逆变换）
+                            let x0 = (r0.x - wx) as f32 + pad as f32 * sc;
+                            let y0 = (r0.y - wy) as f32 + (pad as f32 - 1.0) * sc;
+                            let lh = ed.line_height_px() * sc;
+                            for (x1, x2, line) in ed.selection_runs() {
+                                if x2 > x1 {
+                                    g.fill_rectf(
+                                        gfx::argb(0x66, 0x33, 0x99, 0xFF),
+                                        &crate::geom::RectF::new(
+                                            x0 + x1 * sc,
+                                            y0 + line as f32 * lh,
+                                            (x2 - x1) * sc,
+                                            lh,
+                                        ),
+                                    );
+                                }
+                            }
+                            if self.caret_on {
+                                let (s0, s1) = ed.selection();
+                                let caret_idx = if s0 == s1 { s0 } else { s1 };
+                                let (line, px) = ed.measure_index(caret_idx);
                                 g.fill_rectf(
                                     ed.color,
                                     &crate::geom::RectF::new(
-                                        cx as f32,
-                                        cy as f32,
+                                        x0 + px * sc,
+                                        y0 + line as f32 * lh,
                                         (1.5 * s2).max(1.0),
-                                        caret_h as f32,
+                                        lh,
                                     ),
                                 );
                             }
@@ -908,6 +925,12 @@ impl Handler for Pin {
                 }
                 textedit::WM_APP_TEXT_DONE => {
                     self.commit_editor();
+                    LRESULT(0)
+                }
+                textedit::WM_APP_TEXT_SEL => {
+                    // 鼠标划选 / 移动插入点：文字没变，只需重画（含选区高亮/光标）
+                    self.caret_on = true;
+                    self.invalidate();
                     LRESULT(0)
                 }
                 textedit::WM_APP_TEXT_RESIZE => {

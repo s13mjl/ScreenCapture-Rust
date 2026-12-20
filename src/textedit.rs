@@ -21,9 +21,12 @@ const EM_GETRECT: u32 = 0x00B2;
 const EM_SETRECT: u32 = 0x00B3;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
+const EM_GETSEL: u32 = 0x00B0;
 
 pub const WM_APP_TEXT_DONE: u32 = 0x8000 + 0x21;
 pub const WM_APP_TEXT_RESIZE: u32 = 0x8000 + 0x22;
+/// 选区/插入点变了（文字没变）→ 只需重画编辑框（自绘选区高亮/光标）
+pub const WM_APP_TEXT_SEL: u32 = 0x8000 + 0x23;
 
 /// 全局单例（同一时刻只有一个文本编辑框）
 static mut EDIT_HWND: HWND = HWND(ptr::null_mut());
@@ -165,7 +168,9 @@ impl TextEditor {
         }
     }
 
-    /// 插入符的位置（编辑框客户区坐标）。用于在遮罩层自绘光标。
+    /// 插入符的位置（编辑框客户区坐标）。
+    /// 注意：x 是 EDIT 控件用 GDI 字体排的，和显示用的 GDI+ 字体宽度对不上，
+    /// 自绘光标不要直接用它的 x —— 用 selection() + measure_index()。
     pub fn caret_pos(&self) -> Option<Point> {
         unsafe {
             let mut p = windows::Win32::Foundation::POINT::default();
@@ -175,6 +180,106 @@ impl TextEditor {
                 None
             }
         }
+    }
+
+    /// 当前选区（UTF-16 下标，保证 start <= end）。无选区时 start == end == 插入点。
+    pub fn selection(&self) -> (usize, usize) {
+        unsafe {
+            let mut s: u32 = 0;
+            let mut e: u32 = 0;
+            SendMessageW(
+                self.hwnd,
+                EM_GETSEL,
+                Some(WPARAM(&mut s as *mut u32 as usize)),
+                Some(LPARAM(&mut e as *mut u32 as isize)),
+            );
+            let (a, b) = (s as usize, e as usize);
+            if a <= b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        }
+    }
+
+    /// 显示用的 GDI+ 字体（与画布绘制文字完全同一个字体/字号）
+    fn display_font(&self) -> crate::win32::gfx::Font {
+        crate::win32::gfx::text_font(self.font_px, self.bold, self.italic)
+    }
+
+    /// 一行文字的高度（GDI+ 度量，自绘光标/选区按这个行高走）
+    pub fn line_height_px(&self) -> f32 {
+        let f = self.display_font();
+        crate::win32::gfx::measure_text("Ag", &f, true).1.max(1.0)
+    }
+
+    /// 某一行前 k 个 UTF-16 单元在 GDI+ 下的显示位置（相对文字排版原点）
+    ///
+    /// GDI+ 的 DrawString/MeasureString 左右各带约 0.2*字号 的内边距（leading）：
+    /// measure(prefix) = 2*lead + 字符推进宽度；而文字实际从 x0+lead 开始画。
+    /// 所以边界 x = x0 + (measure(prefix) - lead)；k=0 时落在排版起点 lead。
+    fn prefix_width(&self, line: &str, k_utf16: usize) -> f32 {
+        let lead = self.font_px * 0.2;
+        if line.is_empty() || k_utf16 == 0 {
+            return lead;
+        }
+        let mut out = String::new();
+        let mut n = 0usize;
+        for ch in line.chars() {
+            let c = ch.len_utf16();
+            if n + c > k_utf16 {
+                break;
+            }
+            out.push(ch);
+            n += c;
+        }
+        if out.is_empty() {
+            return lead;
+        }
+        let f = self.display_font();
+        let w = crate::win32::gfx::measure_text(&out, &f, true).0;
+        (w - lead).max(lead)
+    }
+
+    /// UTF-16 下标 → (行号, 该行内显示前缀宽度)，用于自绘插入光标
+    pub fn measure_index(&self, idx: usize) -> (usize, f32) {
+        let text = self.text();
+        let mut cur = 0usize;
+        let mut line_no = 0usize;
+        let mut last_w = 0.0f32;
+        for line in text.split('\n') {
+            let n = line.encode_utf16().count();
+            if idx <= cur + n {
+                return (line_no, self.prefix_width(line, idx - cur));
+            }
+            last_w = self.prefix_width(line, n);
+            cur += n + 1;
+            line_no += 1;
+        }
+        (line_no.saturating_sub(1), last_w)
+    }
+
+    /// 选区高亮（逐行）：(x1, x2, 行号)，偏移相对文本绘制原点（左上）
+    pub fn selection_runs(&self) -> Vec<(f32, f32, usize)> {
+        let (s, e) = self.selection();
+        let mut out = Vec::new();
+        if s >= e {
+            return out;
+        }
+        let text = self.text();
+        let mut cur = 0usize;
+        for (line_no, line) in text.split('\n').enumerate() {
+            let n = line.encode_utf16().count();
+            let a = s.max(cur);
+            let b = e.min(cur + n);
+            if a < b {
+                let x1 = self.prefix_width(line, a - cur);
+                let x2 = self.prefix_width(line, b - cur);
+                out.push((x1, x2, line_no));
+            }
+            cur += n + 1;
+        }
+        out
     }
 
     pub fn container_rect(&self) -> Rect {
@@ -379,7 +484,22 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let _ = SetFocus(Some(hwnd));
-            return call_old(hwnd, msg, wp, lp);
+            let r = call_old(hwnd, msg, wp, lp);
+            notify_sel();
+            return r;
+        }
+        WM_LBUTTONUP => {
+            let r = call_old(hwnd, msg, wp, lp);
+            notify_sel();
+            return r;
+        }
+        WM_MOUSEMOVE => {
+            let r = call_old(hwnd, msg, wp, lp);
+            // 左键按着拖选 → 通知 owner 重画选区高亮（EDIT 本体是全透明的）
+            if (wp.0 & 0x0001) != 0 {
+                notify_sel();
+            }
+            return r;
         }
         _ => call_old(hwnd, msg, wp, lp),
     }
@@ -388,6 +508,12 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 unsafe fn notify_resize() {
     if OWNER_HWND.0 != ptr::null_mut() {
         let _ = PostMessageW(Some(OWNER_HWND), WM_APP_TEXT_RESIZE, WPARAM(0), LPARAM(1));
+    }
+}
+
+unsafe fn notify_sel() {
+    if OWNER_HWND.0 != ptr::null_mut() {
+        let _ = PostMessageW(Some(OWNER_HWND), WM_APP_TEXT_SEL, WPARAM(0), LPARAM(0));
     }
 }
 

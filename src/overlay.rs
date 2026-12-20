@@ -910,22 +910,40 @@ impl Overlay {
             // 气泡与工具条同处一块后缓冲，一次上屏（不单独建窗口，避免跨窗口闪烁）
             Tooltip::paint(&g, self.ox, self.oy);
 
-            // 文本编辑框：自绘文字 + 光标（编辑框窗口本身是透明的）
+            // 文本编辑框：选区高亮 + 插入光标（文字本体已是画布图形，由 canvas.paint 渲染）
             if let Some(ed) = self.editor.as_ref() {
                 let r = ed.container_rect();
                 let s = self.scale_s;
                 let pad = (3.0 * s).round() as i32;
-                // 文本内容本身不再在此处绘制 —— 它已经是画布上的真实图形，
-                // 由 canvas.paint 统一渲染（与提交后完全一致）。这里只画光标。
-                // 插入符：常亮竖线（位置取 EDIT 的 caret）
-                let cp = ed.caret_pos().unwrap_or(crate::geom::Point::new(0, 0));
-                let cx = r.x + pad + cp.x;
-                let cy = r.y + pad + cp.y;
-                let caret_h = (ed.font_px * 1.25).round() as i32;
+                // 文字绘制原点与 shapes::paint_text 保持一致：
+                // 左上 = (container.x + pad, container.y + pad - 1)
+                let x0 = (r.x + pad) as f32;
+                let y0 = (r.y + pad - 1) as f32;
+                let lh = ed.line_height_px();
+                // EDIT 控件自己画的选区在 alpha=1 下看不见 —— 用同一套 GDI+ 度量
+                // 自己画半透明选区高亮。
+                for (x1, x2, line) in ed.selection_runs() {
+                    if x2 > x1 {
+                        g.fill_rectf(
+                            gfx::argb(0x66, 0x33, 0x99, 0xFF),
+                            &RectF::new(x0 + x1, y0 + line as f32 * lh, x2 - x1, lh),
+                        );
+                    }
+                }
+                // 插入光标：x 必须按 GDI+ 前缀宽度算 —— GetCaretPos 的 x 是 EDIT
+                // 控件用 GDI 字体排的，和显示的 GDI+ 字体宽度对不上（会不在字缝里）。
+                let (s0, s1) = ed.selection();
+                let caret_idx = if s0 == s1 { s0 } else { s1 };
                 if self.caret_on {
+                    let (line, px) = ed.measure_index(caret_idx);
                     g.fill_rectf(
                         ed.color,
-                        &RectF::new(cx as f32, cy as f32, (1.5 * s).max(1.0), caret_h as f32),
+                        &RectF::new(
+                            x0 + px,
+                            y0 + line as f32 * lh,
+                            (1.5 * s).max(1.0),
+                            lh,
+                        ),
                     );
                 }
                 let pen = Pen::new(ed.color, 1.0 * self.scale_s).dashed(&[3.0, 3.0]);
@@ -1983,6 +2001,15 @@ impl Handler for Overlay {
                 }
                 textedit::WM_APP_TEXT_DONE => {
                     self.commit_editor();
+                    LRESULT(0)
+                }
+                textedit::WM_APP_TEXT_SEL => {
+                    // 鼠标划选 / 移动插入点：文字没变，只需重画编辑框（含选区高亮/光标）
+                    self.caret_on = true;
+                    if let Some(ed) = self.editor.as_ref() {
+                        let r = ed.container_rect().adjusted(-4, -4, 4, 4);
+                        self.invalidate(r);
+                    }
                     LRESULT(0)
                 }
                 textedit::WM_APP_TEXT_RESIZE => {
