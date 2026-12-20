@@ -539,7 +539,7 @@ impl Pin {
             ((r0.h as f32 / sc) as i32).max(1),
         );
         let (t, fp, b, it) = (
-            ed.text(),
+            ed.display_text(),
             ed.font_px / sc,
             ed.bold,
             ed.italic,
@@ -662,9 +662,29 @@ impl Handler for Pin {
                                     );
                                 }
                             }
+                            // 组字中：给拼音串画下划线；光标落在组字光标处
+                            if let Some((start, len)) = ed.composition_span() {
+                                let (l1, xa) = ed.measure_index(start);
+                                let (l2, xb) = ed.measure_index(start + len);
+                                if l1 == l2 && xb > xa {
+                                    g.fill_rectf(
+                                        ed.color,
+                                        &crate::geom::RectF::new(
+                                            x0 + xa * sc,
+                                            y0 + l1 as f32 * lh + lh - 2.0,
+                                            (xb - xa) * sc,
+                                            1.0,
+                                        ),
+                                    );
+                                }
+                            }
                             if self.caret_on {
                                 let (s0, s1) = ed.selection();
-                                let caret_idx = if s0 == s1 { s0 } else { s1 };
+                                let mut caret_idx = if s0 == s1 { s0 } else { s1 };
+                                if let Some((comp, cur)) = crate::textedit::composition() {
+                                    let clen = comp.encode_utf16().count();
+                                    caret_idx = s0.min(s1) + cur.min(clen);
+                                }
                                 let (line, px) = ed.measure_index(caret_idx);
                                 g.fill_rectf(
                                     ed.color,

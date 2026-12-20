@@ -762,7 +762,7 @@ impl Overlay {
                 // 打开编辑器后立刻把内容同步到画布图形：编辑已有的文本时，
                 // 它的像素在按下那一刻已被清掉，不重绘会"消失"。
                 if let Some(idx) = shape {
-                    let (t, fp, b, it) = (ed.text(), ed.font_px, ed.bold, ed.italic);
+                    let (t, fp, b, it) = (ed.display_text(), ed.font_px, ed.bold, ed.italic);
                     self.canvas.update_text_shape(idx, r, t, fp, b, it);
                 }
                 self.editor = Some(ed);
@@ -930,10 +930,25 @@ impl Overlay {
                         );
                     }
                 }
+                // 组字中（拼音还没上屏）：给拼音串画条下划线；光标落在组字光标处
+                if let Some((start, len)) = ed.composition_span() {
+                    let (l1, xa) = ed.measure_index(start);
+                    let (l2, xb) = ed.measure_index(start + len);
+                    if l1 == l2 && xb > xa {
+                        g.fill_rectf(
+                            ed.color,
+                            &RectF::new(x0 + xa, y0 + l1 as f32 * lh + lh - 2.0, xb - xa, 1.0),
+                        );
+                    }
+                }
                 // 插入光标：x 必须按 GDI+ 前缀宽度算 —— GetCaretPos 的 x 是 EDIT
                 // 控件用 GDI 字体排的，和显示的 GDI+ 字体宽度对不上（会不在字缝里）。
                 let (s0, s1) = ed.selection();
-                let caret_idx = if s0 == s1 { s0 } else { s1 };
+                let mut caret_idx = if s0 == s1 { s0 } else { s1 };
+                if let Some((comp, cur)) = crate::textedit::composition() {
+                    let clen = comp.encode_utf16().count();
+                    caret_idx = s0.min(s1) + cur.min(clen);
+                }
                 if self.caret_on {
                     let (line, px) = ed.measure_index(caret_idx);
                     g.fill_rectf(
@@ -2024,7 +2039,7 @@ impl Handler for Overlay {
                             let new = ed.container_rect();
                             grown = old.union(&new);
                             if let Some(idx) = self.editor_shape {
-                                let (c, t) = (new, ed.text());
+                                let (c, t) = (new, ed.display_text());
                                 let (fp, b, it) = (ed.font_px, ed.bold, ed.italic);
                                 self.canvas.update_text_shape(idx, c, t, fp, b, it);
                             }

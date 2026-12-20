@@ -15,6 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::geom::{Point, Rect};
 use crate::win32::window::scale;
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_CURSORPOS,
+};
 
 const EM_SETSEL: u32 = 0x00B1;
 const EM_GETRECT: u32 = 0x00B2;
@@ -35,6 +38,35 @@ static mut OLD_PROC: WNDPROC = None;
 static mut KEY_COLOR: u32 = 0;
 static mut TEXT_COLOR: u32 = 0;
 static mut CLOSING: bool = false;
+
+/// 输入法组字（拼音）状态：组字串 + 组字光标（UTF-16 单元）。
+/// EDIT 自己的文本里暂时没有组字串，显示时由我们插到插入点处（透明底、把后面文字顶开）。
+#[derive(Clone)]
+struct CompState {
+    text: String,
+    cursor: usize,
+}
+
+static COMP: std::sync::Mutex<Option<CompState>> = std::sync::Mutex::new(None);
+
+/// 当前组字内容（组字串、组字光标）；无组字时返回 None
+pub fn composition() -> Option<(String, usize)> {
+    COMP.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| (c.text.clone(), c.cursor)))
+}
+
+fn set_comp(text: String, cursor: usize) {
+    if let Ok(mut g) = COMP.lock() {
+        *g = Some(CompState { text, cursor });
+    }
+}
+
+fn clear_comp() {
+    if let Ok(mut g) = COMP.lock() {
+        *g = None;
+    }
+}
 
 pub struct TextEditor {
     pub hwnd: HWND,
@@ -64,6 +96,7 @@ impl TextEditor {
             if CLOSING {
                 CLOSING = false;
             }
+            clear_comp();
             // 关闭旧实例
             if EDIT_HWND.0 != ptr::null_mut() {
                 let _ = DestroyWindow(EDIT_HWND);
@@ -243,7 +276,7 @@ impl TextEditor {
 
     /// UTF-16 下标 → (行号, 该行内显示前缀宽度)，用于自绘插入光标
     pub fn measure_index(&self, idx: usize) -> (usize, f32) {
-        let text = self.text();
+        let text = self.display_text();
         let mut cur = 0usize;
         let mut line_no = 0usize;
         let mut last_w = 0.0f32;
@@ -266,7 +299,7 @@ impl TextEditor {
         if s >= e {
             return out;
         }
-        let text = self.text();
+        let text = self.display_text();
         let mut cur = 0usize;
         for (line_no, line) in text.split('\n').enumerate() {
             let n = line.encode_utf16().count();
@@ -298,9 +331,48 @@ impl TextEditor {
         }
     }
 
+    /// 显示用文本：把输入法正在组字的拼音串插到插入点处
+    /// （EDIT 的文本里暂时还没有组字串；不插进去的话，画布上的文字不会给它让位）
+    pub fn display_text(&self) -> String {
+        let base = self.text();
+        let Some((comp, _)) = composition() else {
+            return base;
+        };
+        if comp.is_empty() {
+            return base;
+        }
+        let (s, e) = self.selection();
+        let caret_u16 = s.min(e).min(base.encode_utf16().count());
+        // UTF-16 下标 → 字节边界
+        let mut u = 0usize;
+        let mut byte_idx = base.len();
+        for (bi, ch) in base.char_indices() {
+            if u >= caret_u16 {
+                byte_idx = bi;
+                break;
+            }
+            u += ch.len_utf16();
+        }
+        let mut out = String::with_capacity(base.len() + comp.len());
+        out.push_str(&base[..byte_idx]);
+        out.push_str(&comp);
+        out.push_str(&base[byte_idx..]);
+        out
+    }
+
+    /// 组字串在显示文本中的 (起始 UTF-16 下标, UTF-16 长度)
+    pub fn composition_span(&self) -> Option<(usize, usize)> {
+        let (comp, _) = composition()?;
+        if comp.is_empty() {
+            return None;
+        }
+        let (s, e) = self.selection();
+        Some((s.min(e), comp.encode_utf16().count()))
+    }
+
     /// 重新测量文本 → 调整容器大小
     pub fn remeasure(&mut self) {
-        let text = self.text();
+        let text = self.display_text();
         let s = scale();
         let (_tw_gdi, th, lines) = measure_gdi(&text, self.font_px, self.bold, self.italic);
         let pad = (3.0 * s).round() as i32 * 2;
@@ -368,6 +440,7 @@ impl TextEditor {
 
     /// 关闭（不提交）
     pub fn destroy(&mut self) {
+        clear_comp();
         unsafe {
             if self.hwnd.0 != ptr::null_mut() {
                 CLOSING = true;
@@ -474,6 +547,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // 直接顶替选区（同普通打字会替换选区），而不是拼在选区后头。
             clear_selection_if_any(hwnd);
             let r = call_old(hwnd, msg, wp, lp);
+            set_comp(String::new(), 0);
             notify_resize();
             return r;
         }
@@ -483,11 +557,13 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 clear_selection_if_any(hwnd);
             }
             let r = call_old(hwnd, msg, wp, lp);
+            read_comp_from_ime(hwnd);
             notify_resize();
             return r;
         }
         WM_IME_ENDCOMPOSITION => {
             let r = call_old(hwnd, msg, wp, lp);
+            clear_comp();
             notify_resize();
             return r;
         }
@@ -530,6 +606,45 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         _ => call_old(hwnd, msg, wp, lp),
     }
+}
+
+/// 从 IMM 上下文读当前组字串与组字光标（WM_IME_COMPOSITION 之后调用）
+unsafe fn read_comp_from_ime(hwnd: HWND) {
+    let himc = ImmGetContext(hwnd);
+    if himc.0.is_null() {
+        return;
+    }
+    let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+    if bytes < 0 {
+        clear_comp();
+        let _ = ImmReleaseContext(hwnd, himc);
+        return;
+    }
+    let n = (bytes as usize) / 2;
+    let mut buf: Vec<u16> = vec![0u16; n];
+    let got = if n > 0 {
+        ImmGetCompositionStringW(
+            himc,
+            GCS_COMPSTR,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            bytes as u32,
+        )
+    } else {
+        0
+    };
+    let text = if got > 0 {
+        String::from_utf16_lossy(&buf[..(got as usize) / 2])
+    } else {
+        String::new()
+    };
+    let cur = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+    let clen = text.encode_utf16().count();
+    let mut cursor = if cur > 0 { (cur as u32 & 0xFFFF) as usize } else { clen };
+    if cursor > clen {
+        cursor = clen;
+    }
+    set_comp(text, cursor);
+    let _ = ImmReleaseContext(hwnd, himc);
 }
 
 /// 若有选区，删除选中文本（让输入/组字直接顶替选区）
