@@ -41,6 +41,8 @@ pub struct Pin {
     moving: bool,
     editor: Option<TextEditor>,
     editor_shape: Option<usize>,
+    /// 插入光标当前是否可见（闪烁用）
+    caret_on: bool,
     cursor: Cursor,
     back: Option<Bitmap>,
     /// 悬停超时定时器（同 overlay：画完图 800ms 后清掉 hover 端点手柄）
@@ -75,6 +77,7 @@ pub fn create_canvas(pos: Point, canvas: Canvas) -> Option<HWND> {
         moving: false,
         editor: None,
         editor_shape: None,
+        caret_on: true,
         cursor: Cursor::SizeAll,
         back: None,
         hover_timer_on: false,
@@ -144,6 +147,8 @@ pub const WM_APP_OVERLAY_DESTROY: u32 = 0x8000 + 0x31;
 
 /// 与 overlay 的 TIMER_HOVER 一致：画完图后 800ms 清除 hover 手柄
 const TIMER_HOVER: usize = 1;
+/// 文本插入光标闪烁定时器
+const TIMER_CARET: usize = 2;
 /// 与 overlay 的 TIMER_RBTN 一致：右键挂起定时器
 const TIMER_RBTN: usize = 6;
 
@@ -508,6 +513,10 @@ impl Pin {
             ed.remeasure();
             self.editor = Some(ed);
             self.editor_shape = shape;
+            self.caret_on = true;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+            }
             self.sync_editor_to_canvas();
         }
     }
@@ -550,6 +559,9 @@ impl Pin {
         let Some(mut ed) = self.editor.take() else {
             return;
         };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+        }
         ed.remeasure();
         let r0 = ed.container_rect();
         let text = ed.text();
@@ -629,7 +641,9 @@ impl Handler for Pin {
                         if let Some(ed) = self.editor.as_ref() {
                             let s2 = scale();
                             let pad = (3.0 * s2).round() as i32;
-                            if let Some(cp) = ed.caret_pos() {
+                            if !self.caret_on {
+                                // 闪烁灭相：这次不画光标
+                            } else if let Some(cp) = ed.caret_pos() {
                                 let r0 = ed.container_rect();
                                 let (wx, wy) = self.client_origin();
                                 let cx = r0.x + pad + cp.x - wx;
@@ -860,6 +874,15 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_TIMER => {
+                    if wp.0 == TIMER_CARET {
+                        if self.editor.is_some() {
+                            self.caret_on = !self.caret_on;
+                            self.invalidate();
+                        } else {
+                            let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                        }
+                        return LRESULT(0);
+                    }
                     if wp.0 == TIMER_HOVER {
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER);
                         self.hover_timer_on = false;
@@ -888,6 +911,7 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 textedit::WM_APP_TEXT_RESIZE => {
+                    self.caret_on = true;
                     if lp.0 == 1 {
                         if let Some(ed) = self.editor.as_mut() {
                             ed.remeasure();

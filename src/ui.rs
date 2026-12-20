@@ -894,7 +894,10 @@ pub fn overlay_is_covered() -> bool {
             if w.0.is_null() {
                 break;
             }
-            if IsWindowVisible(w).as_bool() {
+            // 文本编辑框是自己人（置顶的透明 EDIT）：不能把它当成"别的窗口盖住了"，
+            // 否则 raise_owner 会把遮罩重新提到它上面，鼠标就点不到编辑框
+            // （表现为无法用鼠标选中文本 / 调整插入光标）。
+            if w != crate::textedit::editor_hwnd() && IsWindowVisible(w).as_bool() {
                 let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
                 if ex & (WS_EX_TOPMOST.0 as isize) != 0 {
                     return true;

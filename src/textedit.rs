@@ -92,14 +92,16 @@ impl TextEditor {
             OWNER_HWND = owner;
             TEXT_COLOR = color;
 
-            // 编辑框本身完全不上屏（alpha=0）：文字改由遮罩层用 GDI+ 统一绘制。
+            // 编辑框本身不上屏（几乎全透明）：文字改由遮罩层用 GDI+ 统一绘制。
             // 原因：色键透明是"全有或全无"，文字抗锯齿边缘会混入键色，斜体时
             // 尤其明显（看起来有淡灰底）；而且 EDIT 用 GDI 渲染、最终图形用
             // GDI+ 渲染，两者抗锯齿不同 → 提交前后颜色会变。
-            // 保留 KEY_COLOR 仅用于 EDIT 的背景刷（反正不可见）。
+            // 注意：alpha 不能设 0 —— 分层窗口 alpha=0 时鼠标会被穿透
+            // （WindowFromPoint 命中不到它），于是无法用鼠标选字/点光标。
+            // 用 1（1/255 肉眼不可见）既不可见又能被鼠标命中。
             let key = sample_color & 0x00FF_FFFF;
             KEY_COLOR = key;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
 
             // 字体
             let hfont = create_font(font_px, bold, italic);
@@ -210,12 +212,16 @@ impl TextEditor {
         unsafe {
             let s = scale();
             let pad = (3.0 * s).round() as i32;
+            // 给 IME 组字留足宽度：EDIT 窗口几乎全透明（alpha=1），宽度不影响显示；
+            // 但输入法（TSF）的拼音组字是按 EDIT 客户区里的文字布局来画的，客户区
+            // 太窄（跟着文本宽度收缩到几十像素）时拼音会按字换行 → 竖着一条。
+            let cw = (self.w - pad * 2).max((360.0 * s) as i32);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
                 pos.x + pad,
                 pos.y + pad,
-                (self.w - pad * 2).max(1),
+                cw,
                 (self.h - pad * 2).max(1),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
@@ -342,6 +348,13 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return r;
         }
         WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_CHAR => {
+            let r = call_old(hwnd, msg, wp, lp);
+            notify_resize();
+            return r;
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            // 输入法组字（拼音）期间也要同步一次：文字可能还没提交，
+            // 但容器要跟着组字内容变宽（横向排开）。
             let r = call_old(hwnd, msg, wp, lp);
             notify_resize();
             return r;

@@ -34,6 +34,8 @@ const TIMER_AUTO: usize = 5;
 const TIMER_RBTN: usize = 6;
 /// 显示工具栏后的"再确认"定时器：若那一帧没画上去，稍后再强制重绘一次
 const TIMER_BAR_RECHECK: usize = 7;
+/// 文本插入光标闪烁定时器
+const TIMER_CARET: usize = 8;
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -63,6 +65,8 @@ pub struct Overlay {
     last_text_rect: Rect,
     editor: Option<TextEditor>,
     editor_shape: Option<usize>,
+    /// 插入光标当前是否可见（闪烁用）
+    caret_on: bool,
     dragging: bool,
     pub custom_cap: i32,
     scale_s: f32,
@@ -132,6 +136,7 @@ impl Overlay {
             last_text_rect: Rect::ZERO,
             editor: None,
             editor_shape: None,
+            caret_on: true,
             dragging: false,
             custom_cap: cmd().custom_cap,
             scale_s: scale(),
@@ -762,6 +767,11 @@ impl Overlay {
                 }
                 self.editor = Some(ed);
                 self.editor_shape = shape;
+                // 插入光标闪烁（同普通文本框：约 530ms 亮/灭切换）
+                self.caret_on = true;
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+                }
                 self.invalidate(r.adjusted(-4, -4, 4, 4));
             }
             None => {}
@@ -780,6 +790,9 @@ impl Overlay {
         let Some(mut ed) = self.editor.take() else {
             return;
         };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+        }
         // 提交前重新测量，避免"重排消息仍在队列里"导致尺寸过小
         ed.remeasure();
         let text = ed.text();
@@ -909,10 +922,12 @@ impl Overlay {
                 let cx = r.x + pad + cp.x;
                 let cy = r.y + pad + cp.y;
                 let caret_h = (ed.font_px * 1.25).round() as i32;
-                g.fill_rectf(
-                    ed.color,
-                    &RectF::new(cx as f32, cy as f32, (1.5 * s).max(1.0), caret_h as f32),
-                );
+                if self.caret_on {
+                    g.fill_rectf(
+                        ed.color,
+                        &RectF::new(cx as f32, cy as f32, (1.5 * s).max(1.0), caret_h as f32),
+                    );
+                }
                 let pen = Pen::new(ed.color, 1.0 * self.scale_s).dashed(&[3.0, 3.0]);
                 g.draw_rect(
                     &pen,
@@ -1915,6 +1930,20 @@ impl Handler for Overlay {
                         // 无条件周期性 SetWindowPos 会让 DWM 反复重组，看起来像闪动
                         if ui::overlay_is_covered() {
                             ui::raise_owner();
+                            // 若正在编辑文本，编辑框也得举回最前，否则刚抬起的遮罩
+                            // 会盖住编辑框，鼠标就点不到它（选不了字/调不了光标）
+                            let eh = crate::textedit::editor_hwnd();
+                            if !eh.0.is_null() {
+                                let _ = SetWindowPos(
+                                    eh,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
                         }
                         return LRESULT(0);
                     }
@@ -1923,6 +1952,18 @@ impl Handler for Overlay {
                         self.hover_timer_on = false;
                         self.canvas.hover = None;
                         self.invalidate_all();
+                        return LRESULT(0);
+                    }
+                    if wp.0 == TIMER_CARET {
+                        if self.editor.is_some() {
+                            self.caret_on = !self.caret_on;
+                            if let Some(ed) = self.editor.as_ref() {
+                                let r = ed.container_rect().adjusted(-4, -4, 4, 4);
+                                self.invalidate(r);
+                            }
+                        } else {
+                            let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                        }
                         return LRESULT(0);
                     }
                     LRESULT(0)
@@ -1948,6 +1989,7 @@ impl Handler for Overlay {
                     if lp.0 == 1 {
                         // 文本变化 → 重新测量，并把内容同步到画布上的文本图形
                         // （它已经参与正常渲染，所以显示效果与提交后完全一致）
+                        self.caret_on = true;
                         let mut grown = crate::geom::Rect::ZERO;
                         if let Some(ed) = self.editor.as_mut() {
                             let old = ed.container_rect();
