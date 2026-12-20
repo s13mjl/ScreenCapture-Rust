@@ -341,6 +341,7 @@ impl Pin {
             // 注意：不要禁用 "pin" —— 它正是"结束编辑、回到钉图模式"的入口；
             // undo/redo 也不硬禁用，交给 sync_undo 按画布状态刷新（同 overlay）。
             self.bar = Some(b);
+            self.btns_hover = -1;
             // 默认选中「选择」工具（state 11）：既能满足 `state > ST_TOOL`
             // 进入画布编辑分支，又和第一次截图编辑一样是"选择模式"，
             // 不会一进来就默认为矩形工具。
@@ -711,8 +712,8 @@ impl Handler for Pin {
                             g.draw_text(&text, &font, 0xFFFF_FFFF, &r.to_rectf(), 1, 1, true);
                         }
 
-                        // 右上角两个按钮
-                        if self.btns_visible {
+                        // 右上角两个按钮（仅钉图模式显示；编辑态不显示）
+                        if self.btns_visible && self.bar.is_none() {
                             let s = scale();
                             let bw = (33.0 * s) as i32;
                             let bh = (30.0 * s) as i32;
@@ -1042,8 +1043,12 @@ impl Pin {
             return;
         }
 
-        // 右上角按钮
-        if y < (30.0 * s) as i32 && x >= img_w - (66.0 * s) as i32 && x < img_w {
+        // 右上角按钮（仅钉图模式；编辑态不显示也不做悬停）
+        if self.bar.is_none()
+            && y < (30.0 * s) as i32
+            && x >= img_w - (66.0 * s) as i32
+            && x < img_w
+        {
             let half = img_w - (33.0 * s) as i32;
             let idx = if x < half { 0 } else { 1 };
             if self.btns_hover != idx {
@@ -1215,7 +1220,8 @@ impl Pin {
         if self.editor.is_some() {
             self.commit_editor();
         }
-        if y < (30.0 * s) as i32
+        if self.bar.is_none()
+            && y < (30.0 * s) as i32
             && x >= img_w - (66.0 * s) as i32
             && x < img_w
             && self.btns_visible
