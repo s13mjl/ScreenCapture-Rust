@@ -17,6 +17,7 @@ use crate::geom::{Point, Rect};
 use crate::win32::window::scale;
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR,
 };
 
 const EM_SETSEL: u32 = 0x00B1;
@@ -24,6 +25,7 @@ const EM_GETRECT: u32 = 0x00B2;
 const EM_SETRECT: u32 = 0x00B3;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
+const EM_REPLACESEL: u32 = 0x00C2;
 const EM_GETSEL: u32 = 0x00B0;
 
 pub const WM_APP_TEXT_DONE: u32 = 0x8000 + 0x21;
@@ -546,26 +548,27 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // 开始拼音组字：若有选区，先删掉选中的文本 —— 让第一个拼音字母
             // 直接顶替选区（同普通打字会替换选区），而不是拼在选区后头。
             clear_selection_if_any(hwnd);
-            let r = call_old(hwnd, msg, wp, lp);
+            // 注意：组字消息不再交回默认处理 —— 默认处理会弹出系统那层
+            // “白底拼音组合窗”。组字串由我们读出来并入画布文字（透明底、
+            // 把后面的字自然顶开），最终提交串自己写入 EDIT 文本。
             set_comp(String::new(), 0);
             notify_resize();
-            return r;
+            return LRESULT(0);
         }
         WM_IME_COMPOSITION => {
             // 部分输入法在组字更新时才带着选区状态，这里再兜一次
             if (lp.0 & 0x0008) != 0 {
                 clear_selection_if_any(hwnd);
             }
-            let r = call_old(hwnd, msg, wp, lp);
+            commit_result_str(hwnd, lp.0);
             read_comp_from_ime(hwnd);
             notify_resize();
-            return r;
+            return LRESULT(0);
         }
         WM_IME_ENDCOMPOSITION => {
-            let r = call_old(hwnd, msg, wp, lp);
             clear_comp();
             notify_resize();
-            return r;
+            return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
@@ -606,6 +609,40 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         _ => call_old(hwnd, msg, wp, lp),
     }
+}
+
+/// 最终提交串（GCS_RESULTSTR）：自己写进 EDIT 文本
+/// （因为组字消息不再交回默认处理，默认的“把结果串插入文本”也由这里代劳）
+unsafe fn commit_result_str(hwnd: HWND, lparam: isize) {
+    if ((lparam as u32) & GCS_RESULTSTR.0) == 0 {
+        return;
+    }
+    let himc = ImmGetContext(hwnd);
+    if himc.0.is_null() {
+        return;
+    }
+    let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+    if bytes > 0 {
+        let mut buf: Vec<u16> = vec![0u16; (bytes as usize) / 2];
+        let got = ImmGetCompositionStringW(
+            himc,
+            GCS_RESULTSTR,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            bytes as u32,
+        );
+        if got > 0 {
+            let s = String::from_utf16_lossy(&buf[..(got as usize) / 2]);
+            let mut w: Vec<u16> = s.encode_utf16().collect();
+            w.push(0);
+            let _ = SendMessageW(
+                hwnd,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(w.as_ptr() as isize)),
+            );
+        }
+    }
+    let _ = ImmReleaseContext(hwnd, himc);
 }
 
 /// 从 IMM 上下文读当前组字串与组字光标（WM_IME_COMPOSITION 之后调用）
