@@ -469,9 +469,24 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             notify_resize();
             return r;
         }
-        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
-            // 输入法组字（拼音）期间也要同步一次：文字可能还没提交，
-            // 但容器要跟着组字内容变宽（横向排开）。
+        WM_IME_STARTCOMPOSITION => {
+            // 开始拼音组字：若有选区，先删掉选中的文本 —— 让第一个拼音字母
+            // 直接顶替选区（同普通打字会替换选区），而不是拼在选区后头。
+            clear_selection_if_any(hwnd);
+            let r = call_old(hwnd, msg, wp, lp);
+            notify_resize();
+            return r;
+        }
+        WM_IME_COMPOSITION => {
+            // 部分输入法在组字更新时才带着选区状态，这里再兜一次
+            if (lp.0 & 0x0008) != 0 {
+                clear_selection_if_any(hwnd);
+            }
+            let r = call_old(hwnd, msg, wp, lp);
+            notify_resize();
+            return r;
+        }
+        WM_IME_ENDCOMPOSITION => {
             let r = call_old(hwnd, msg, wp, lp);
             notify_resize();
             return r;
@@ -514,6 +529,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return r;
         }
         _ => call_old(hwnd, msg, wp, lp),
+    }
+}
+
+/// 若有选区，删除选中文本（让输入/组字直接顶替选区）
+unsafe fn clear_selection_if_any(hwnd: HWND) {
+    let mut s: u32 = 0;
+    let mut e: u32 = 0;
+    SendMessageW(
+        hwnd,
+        EM_GETSEL,
+        Some(WPARAM(&mut s as *mut u32 as usize)),
+        Some(LPARAM(&mut e as *mut u32 as isize)),
+    );
+    if e > s {
+        let _ = SendMessageW(hwnd, WM_CLEAR, Some(WPARAM(0)), Some(LPARAM(0)));
     }
 }
 
