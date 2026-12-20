@@ -302,13 +302,25 @@ impl TextEditor {
     pub fn remeasure(&mut self) {
         let text = self.text();
         let s = scale();
-        let (tw, th, lines) = measure_gdi(&text, self.font_px, self.bold, self.italic);
+        let (_tw_gdi, th, lines) = measure_gdi(&text, self.font_px, self.bold, self.italic);
         let pad = (3.0 * s).round() as i32 * 2;
         let lh = th.max(1);
-        // 宽度留余量：这里的 tw 是用 GDI 量的，而最终绘制走 GDI+（更宽）。
-        // 不留余量会导致容器偏窄——末尾字符被裁、移动后清背景也不全。
-        let slack = (24.0 * s).round() as i32;
-        self.w = ((tw as i32).max((2.0 * s) as i32)) + pad + slack;
+        // 宽度改用与显示文字一致的 GDI+ 度量：
+        //   GDI+ 的左右各有约 0.2*字号 的 leading，measure = 2*lead + 字符推进；
+        //   文字实际画在 x0+lead 起、到 x0+lead+advance 止 → 可见文字宽 = measure - lead。
+        // 旧实现用 GDI 测量（与 GDI+ 显示宽度不一致）再加 24px slack 兜底，
+        // 容器右边因此多出一截空白。
+        let f = self.display_font();
+        let lead = self.font_px * 0.2;
+        let mut tw = 0.0f32;
+        for line in text.split('\n') {
+            let l = line.trim_end_matches('\r');
+            if !l.is_empty() {
+                let (w, _) = crate::win32::gfx::measure_text(l, &f, true);
+                tw = tw.max((w - lead).max(0.0));
+            }
+        }
+        self.w = (tw.ceil() as i32).max((2.0 * s) as i32) + pad;
         self.h = lines * lh + pad;
         self.reposition(self.pos);
     }
