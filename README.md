@@ -94,7 +94,7 @@ cd ScreenCapture-Rust
 | 已绘制元素可再次编辑 / 移动 / 删除 | ✅ | 悬停显示控制点，`Delete`/`Backspace` 删除 |
 | 撤销 / 重做 | ✅ | `Ctrl+Z` / `Ctrl+Y`，按钮自动置灰 |
 | 钉图窗口（滚轮缩放、拖动、继续标注） | ✅ | 缩放后仍可标注（修正原版缺陷） |
-| 保存文件 / 复制到剪贴板 | ✅ | `Ctrl+S` / `Ctrl+C` / 双击左键；可选压缩与缩放 |
+| 保存文件 / 复制到剪贴板 | ✅ | `Ctrl+S` / `Ctrl+C` / 双击右键 / `Enter`；可选压缩与缩放 |
 | 工具栏按钮顺序 / 显隐自定义 | ✅ | `--tool:"rect,arrow,\|,clipboard,save,close"` |
 | 长截图（滚动拼接） | ✅ | 手动滚动 + 160 行灰度 SSD 模板匹配（多线程）；框选后由你滚动目标窗口，程序自动抓帧拼接 |
 | 中英文界面 | ✅ | `--lang:zhcn` / `--lang:en` |
@@ -153,7 +153,7 @@ ScreenCapture.exe --tool:"rect,ellipse,arrow,number,line,text,mosaic,eraser,|,un
 
 | 键 | 功能 |
 | --- | --- |
-| `Ctrl+C` / 双击左键 | 保存到剪贴板 |
+| `Ctrl+C` / 双击右键 / `Enter` | 保存到剪贴板 |
 | `Ctrl+S` | 保存到文件 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Ctrl+R` / `Ctrl+H` / `Ctrl+K` / `Ctrl+P` | 复制 RGB / HEX / CMYK / 坐标 |
