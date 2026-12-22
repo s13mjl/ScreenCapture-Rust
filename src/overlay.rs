@@ -78,6 +78,9 @@ pub struct Overlay {
     trace: Vec<String>,
     /// 右键已按下、等待确认是单击（退出）还是双击（复制到剪贴板）
     rbtn_pending: bool,
+    /// 右键双击已复制到剪贴板，等这次右键的 WM_RBUTTONUP 到了再退出
+    /// （避免提前退出后 UP 落到下面的窗口，触发对方的右键菜单）
+    rbtn_after_copy: bool,
     /// 工具栏显示后还要脉冲重刷的次数（远程桌面/远程控制下画面传输可能丢帧）
     bar_recheck_left: u8,
     /// 各工具二级子栏的选项快照（切走再切回同一工具时恢复上次的选项）
@@ -147,6 +150,7 @@ impl Overlay {
             auto_visited: Vec::new(),
             trace: Vec::new(),
             rbtn_pending: false,
+            rbtn_after_copy: false,
             bar_recheck_left: 0,
             sub_states: Vec::new(),
             mask_dragging: false,
@@ -428,9 +432,13 @@ impl Overlay {
         self.canvas.target_image(&m)
     }
 
-    fn save_to_clipboard(&mut self) {
+    fn copy_to_clipboard(&mut self) {
         let img = self.target_image();
         util::img_to_clipboard(&img);
+    }
+
+    fn save_to_clipboard(&mut self) {
+        self.copy_to_clipboard();
         crate::win32::app::quit(exit_code::CLIPBOARD);
     }
 
@@ -1903,10 +1911,24 @@ impl Handler for Overlay {
                     LRESULT(0)
                 }
                 WM_RBUTTONDBLCLK => {
-                    // 双击右键：取消挂起的退出，复制到剪贴板
+                    // 双击右键：取消挂起的退出，复制到剪贴板。
+                    // 但先别退出：这一次右键的 WM_RBUTTONUP 还没到，现在就退的话
+                    // 抬起消息会落到截图工具下面的窗口上，触发对方的右键菜单
+                    // （剪切/复制/粘贴/全选）。等 UP 到了（或兜底定时器）再退。
                     self.rbtn_pending = false;
-                    let _ = KillTimer(Some(hwnd), TIMER_RBTN);
-                    self.save_to_clipboard();
+                    self.rbtn_after_copy = true;
+                    self.copy_to_clipboard();
+                    let _ = SetTimer(Some(hwnd), TIMER_RBTN, 300, None);
+                    LRESULT(0)
+                }
+                WM_RBUTTONUP => {
+                    // 右键抬起不交默认处理（DefWindowProc 会据此生成 WM_CONTEXTMENU）
+                    if self.rbtn_after_copy {
+                        // 双击复制后的那次抬起：吞掉它，然后退出
+                        self.rbtn_after_copy = false;
+                        let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                        crate::win32::app::quit(exit_code::CLIPBOARD);
+                    }
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
@@ -1955,6 +1977,11 @@ impl Handler for Overlay {
                             // 定时间隔内没等到双击 -> 按单击处理：退出
                             self.rbtn_pending = false;
                             crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                        }
+                        if self.rbtn_after_copy {
+                            // 兜底：双击复制后没等到抬起（极少数情况）也要退出
+                            self.rbtn_after_copy = false;
+                            crate::win32::app::quit(exit_code::CLIPBOARD);
                         }
                         return LRESULT(0);
                     }

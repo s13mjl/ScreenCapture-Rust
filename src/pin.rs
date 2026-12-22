@@ -49,6 +49,8 @@ pub struct Pin {
     hover_timer_on: bool,
     /// 右键挂起（同 overlay：等双击间隔判断单击/双击）
     rbtn_pending: bool,
+    /// 右键双击已复制，等这次右键的 WM_RBUTTONUP 到了再退出（同 overlay）
+    rbtn_after_copy: bool,
     /// 各工具二级子栏的选项快照（切走再切回同一工具时恢复上次的选项）
     sub_states: Vec<(i32, ui::SubBarState)>,
 }
@@ -82,6 +84,7 @@ pub fn create_canvas(pos: Point, canvas: Canvas) -> Option<HWND> {
         back: None,
         hover_timer_on: false,
         rbtn_pending: false,
+        rbtn_after_copy: false,
         sub_states: Vec::new(),
     };
     let hwnd = Window::create(
@@ -268,9 +271,13 @@ impl Pin {
             .target_image(&Rect::new(0, 0, self.init_w, self.init_h))
     }
 
-    fn save_clipboard(&mut self) {
+    fn copy_to_clipboard(&mut self) {
         let img = self.target_image();
         util::img_to_clipboard(&img);
+    }
+
+    fn save_clipboard(&mut self) {
+        self.copy_to_clipboard();
         crate::win32::app::quit(exit_code::CLIPBOARD);
     }
 
@@ -833,10 +840,22 @@ impl Handler for Pin {
                     LRESULT(0)
                 }
                 WM_RBUTTONDBLCLK => {
-                    // 双击右键：取消退出，复制到剪贴板（同 overlay）
+                    // 双击右键：取消退出，复制到剪贴板（同 overlay）。
+                    // 先别退出：等这次右键的 WM_RBUTTONUP 到了再退，否则抬起
+                    // 消息落到下面的窗口上会弹出对方的右键菜单。
                     self.rbtn_pending = false;
-                    let _ = KillTimer(Some(hwnd), TIMER_RBTN);
-                    self.save_clipboard();
+                    self.rbtn_after_copy = true;
+                    self.copy_to_clipboard();
+                    let _ = SetTimer(Some(hwnd), TIMER_RBTN, 300, None);
+                    LRESULT(0)
+                }
+                WM_RBUTTONUP => {
+                    // 右键抬起不交默认处理（否则 DefWindowProc 生成 WM_CONTEXTMENU）
+                    if self.rbtn_after_copy {
+                        self.rbtn_after_copy = false;
+                        let _ = KillTimer(Some(hwnd), TIMER_RBTN);
+                        crate::win32::app::quit(exit_code::CLIPBOARD);
+                    }
                     LRESULT(0)
                 }
                 WM_MOUSEWHEEL => {
@@ -933,6 +952,11 @@ impl Handler for Pin {
                             // 双击间隔内没等到双击 -> 按单击处理：退出（同 overlay）
                             self.rbtn_pending = false;
                             crate::win32::app::quit(exit_code::RIGHT_CLICK);
+                        }
+                        if self.rbtn_after_copy {
+                            // 兜底：双击复制后没等到抬起也要退出
+                            self.rbtn_after_copy = false;
+                            crate::win32::app::quit(exit_code::CLIPBOARD);
                         }
                     }
                     LRESULT(0)
