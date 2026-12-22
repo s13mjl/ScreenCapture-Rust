@@ -697,11 +697,75 @@ impl Shape {
                     }
                     _ => {}
                 }
+                // 按住 Shift：正方形 / 正圆。
+                // 旧写法只把 w / h 拉平（保持左上角不动），往左/上拖时"起始落点"
+                // 那个顶点会跟着跑。正确做法：
+                //   * 角手柄（含新建时的 ST_SIZING4）：锚住对角顶点（新建即按下的那点）
+                //     固定不动，边长 = max(|dx|,|dy|)，朝鼠标所在象限展开；
+                //   * 边中点手柄（1/3/5/7）：锚住对面那条边 + 另一轴的中线，对称放大。
                 if shift {
-                    if self.rect.w > self.rect.h {
-                        self.rect.h = self.rect.w;
-                    } else {
-                        self.rect.w = self.rect.h;
+                    let (tl, rb) = (self.top_left, self.right_bottom);
+                    match self.state {
+                        ST_SIZING0 | ST_SIZING2 | ST_SIZING4 | ST_SIZING6 => {
+                            let (ax, ay) = match self.state {
+                                ST_SIZING0 => (rb.0, rb.1),
+                                ST_SIZING2 => (tl.0, rb.1),
+                                ST_SIZING4 => (tl.0, tl.1),
+                                _ => (rb.0, tl.1),
+                            };
+                            let dx = x - ax;
+                            let dy = y - ay;
+                            let side = dx.abs().max(dy.abs());
+                            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                            self.rect
+                                .set_coords(ax, ay, ax + sx * side, ay + sy * side);
+                        }
+                        ST_SIZING1 => {
+                            // 上边中点：底边固定、横向以原中线居中
+                            let cx = (tl.0 + rb.0) * 0.5;
+                            let side = (y - rb.1).abs();
+                            let half = side * 0.5;
+                            if y <= rb.1 {
+                                self.rect.set_coords(cx - half, rb.1 - side, cx + half, rb.1);
+                            } else {
+                                self.rect.set_coords(cx - half, rb.1, cx + half, rb.1 + side);
+                            }
+                        }
+                        ST_SIZING5 => {
+                            // 下边中点：顶边固定、横向以原中线居中
+                            let cx = (tl.0 + rb.0) * 0.5;
+                            let side = (y - tl.1).abs();
+                            let half = side * 0.5;
+                            if y >= tl.1 {
+                                self.rect.set_coords(cx - half, tl.1, cx + half, tl.1 + side);
+                            } else {
+                                self.rect.set_coords(cx - half, tl.1 - side, cx + half, tl.1);
+                            }
+                        }
+                        ST_SIZING3 => {
+                            // 右边中点：左边固定、纵向以原中线居中
+                            let cy = (tl.1 + rb.1) * 0.5;
+                            let side = (x - tl.0).abs();
+                            let half = side * 0.5;
+                            if x >= tl.0 {
+                                self.rect.set_coords(tl.0, cy - half, tl.0 + side, cy + half);
+                            } else {
+                                self.rect.set_coords(tl.0 - side, cy - half, tl.0, cy + half);
+                            }
+                        }
+                        ST_SIZING7 => {
+                            // 左边中点：右边固定、纵向以原中线居中
+                            let cy = (tl.1 + rb.1) * 0.5;
+                            let side = (x - rb.0).abs();
+                            let half = side * 0.5;
+                            if x <= rb.0 {
+                                self.rect.set_coords(rb.0 - side, cy - half, rb.0, cy + half);
+                            } else {
+                                self.rect.set_coords(rb.0, cy - half, rb.0 + side, cy + half);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1309,5 +1373,48 @@ mod cursor_tests {
         let act = e.mouse_move(80.0, 60.0, true);
         assert!(act.hit, "椭圆内部应命中");
         assert_eq!(act.cursor, Some(Cursor::SizeAll), "应给出移动光标");
+    }
+}
+
+#[cfg(test)]
+mod shift_square_tests {
+    use super::*;
+
+    /// 按住 Shift 从右下往左上拖：起始落点(右下顶点)必须固定不动，边长=max(|dx|,|dy|)。
+    #[test]
+    fn shift_square_keeps_start_corner() {
+        let mut r = Shape::new(Kind::Rect, Style::default());
+        r.mouse_press(200.0, 200.0, false);
+        r.mouse_drag(100.0, 150.0, true); // dx=-100, dy=-50 -> side=100
+        assert!((r.rect.right() - 200.0).abs() < 0.01, "right={}", r.rect.right());
+        assert!((r.rect.bottom() - 200.0).abs() < 0.01, "bottom={}", r.rect.bottom());
+        assert!((r.rect.w - 100.0).abs() < 0.01 && (r.rect.h - 100.0).abs() < 0.01);
+    }
+
+    /// 向右下拖：起点(左上)固定，圆/椭圆同样变正圆。
+    #[test]
+    fn shift_circle_keeps_top_left_and_is_round() {
+        let mut e = Shape::new(Kind::Ellipse, Style::default());
+        e.mouse_press(50.0, 60.0, false);
+        e.mouse_drag(150.0, 80.0, true); // dx=100, dy=20 -> side=100
+        assert!((e.rect.x - 50.0).abs() < 0.01 && (e.rect.y - 60.0).abs() < 0.01);
+        assert!((e.rect.w - 100.0).abs() < 0.01 && (e.rect.h - 100.0).abs() < 0.01);
+    }
+
+    /// 边中手柄 + Shift：对面那条边保持固定（例：拖右边中点，左边固定）。
+    #[test]
+    fn shift_edge_handle_keeps_opposite_edge() {
+        let mut r = Shape::new(Kind::Rect, Style::default());
+        r.mouse_press(20.0, 20.0, false);
+        r.mouse_drag(120.0, 80.0, false); // rect 20..120 x 20..80
+        let _ = r.mouse_release();
+        r.state = ST_READY;
+        let _ = r.mouse_move(120.0, 50.0, true); // 命中右边中点手柄
+        assert_eq!(r.hover, 3, "应命中右边中点");
+        r.mouse_press(120.0, 50.0, false);
+        r.mouse_drag(150.0, 50.0, true); // 向右拉宽 & Shift
+        assert!((r.rect.x - 20.0).abs() < 0.01, "左边应固定: x={}", r.rect.x);
+        assert!((r.rect.w - r.rect.h).abs() < 0.01, "应为正方形");
+        assert!((r.rect.w - 130.0).abs() < 0.01, "边长 = 150-20 = 130: w={}", r.rect.w);
     }
 }
