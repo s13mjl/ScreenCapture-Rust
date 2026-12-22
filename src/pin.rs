@@ -904,7 +904,12 @@ impl Handler for Pin {
                     if ctrl {
                         match vk as u8 as char {
                             'Z' => {
-                                self.canvas.undo();
+                                // Ctrl+Shift+Z 也做重做（与 Ctrl+Y 并列）
+                                if is_shift() {
+                                    self.canvas.redo();
+                                } else {
+                                    self.canvas.undo();
+                                }
                                 self.sync_undo();
                                 self.invalidate();
                             }

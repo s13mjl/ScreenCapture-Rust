@@ -155,7 +155,7 @@ ScreenCapture.exe --tool:"rect,ellipse,arrow,number,line,text,mosaic,eraser,|,un
 | --- | --- |
 | `Ctrl+C` / 双击右键 / `Enter` | 保存到剪贴板 |
 | `Ctrl+S` | 保存到文件 |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | 撤销 / 重做 |
 | `Ctrl+R` / `Ctrl+H` / `Ctrl+K` / `Ctrl+P` | 复制 RGB / HEX / CMYK / 坐标 |
 | `Delete` / `Backspace` | 删除悬停的标注 |
 | `↑↓←→` | 微调光标位置（1px） |
