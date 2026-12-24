@@ -5,9 +5,15 @@ use crate::geom::Rect;
 use crate::win32::gdi::{self, Bitmap};
 use crate::win32::gfx;
 use crate::win32::window::screen_cursor_pos;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
 
-/// 保存到文件；成功返回 true
-pub fn save_to_file(img: &Bitmap) -> bool {
+/// 保存到文件；成功返回 true。
+/// `owner`：弹出"选择保存路径"对话框时的属主窗口。交互窗口（遮罩/钉图/长截图）
+/// 必须传自身 HWND，不能传 None —— 本程序窗口都是 WS_EX_TOPMOST，
+/// 没有属主的对话框会落在非置顶带（被置顶窗口压在下面）且不禁用属主窗口。
+pub fn save_to_file(img: &Bitmap, owner: Option<HWND>) -> bool {
     let c = cmd();
     let save_path = &c.save_path;
     let quality = c.compress_quality;
@@ -36,7 +42,28 @@ pub fn save_to_file(img: &Bitmap) -> bool {
     let file_name = format!("Img{}.png", now_stamp());
     let mut file_path;
     if save_path.is_empty() {
-        match gdi::save_file_dialog(None, crate::lang::t(lang(), "saveFile"), &file_name) {
+        // 对话框开着期间置模态标志（Drop 兜底复位，取消/出错也会复位）：
+        // 防止遮罩/长截图的置顶定时器在对话框的消息循环里把对话框盖掉。
+        struct ModalGuard;
+        impl Drop for ModalGuard {
+            fn drop(&mut self) {
+                crate::app::set_modal_dialog_open(false);
+            }
+        }
+        crate::app::set_modal_dialog_open(true);
+        let _guard = ModalGuard;
+        let picked = gdi::save_file_dialog(owner, crate::lang::t(lang(), "saveFile"), &file_name);
+        drop(_guard);
+        // 对话框关闭后把焦点还给属主（尤其点"取消"时，保证还能继续快捷键操作）
+        if let Some(h) = owner {
+            unsafe {
+                if IsWindow(Some(h)).as_bool() {
+                    let _ = SetForegroundWindow(h);
+                    let _ = SetFocus(Some(h));
+                }
+            }
+        }
+        match picked {
             Some(p) => file_path = p,
             None => return false,
         }
@@ -51,7 +78,11 @@ pub fn save_to_file(img: &Bitmap) -> bool {
         };
         file_path = format!("{}{}{}", save_path, sep, file_name);
     }
-    gdi::save_png(&file_path, &scaled, quality)
+    let ok = gdi::save_png(&file_path, &scaled, quality);
+    if !ok {
+        crate::win32::window::log(&format!("save_png 写文件失败: {}", file_path));
+    }
+    ok
 }
 
 fn now_stamp() -> String {

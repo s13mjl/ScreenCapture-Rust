@@ -711,6 +711,14 @@ pub fn save_file_dialog(owner: Option<HWND>, title: &str, default_name: &str) ->
             let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
             Some(String::from_utf16_lossy(&buf[..len]))
         } else {
+            // 0 表示用户点了取消；非 0 说明对话框本身报错（未弹出）。
+            let err = CommDlgExtendedError().0;
+            if err != 0 {
+                crate::win32::window::log(&format!(
+                    "GetSaveFileNameW 失败 CommDlgExtendedError={:#x}",
+                    err
+                ));
+            }
             None
         }
     }

@@ -283,7 +283,7 @@ impl Pin {
 
     fn save_file(&mut self) {
         let img = self.target_image();
-        if util::save_to_file(&img) {
+        if util::save_to_file(&img, Some(self.hwnd)) {
             crate::win32::app::quit(exit_code::SAVE_FILE);
         }
     }

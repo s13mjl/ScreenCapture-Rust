@@ -886,7 +886,7 @@ pub fn set_topmost_owner(h: HWND) {
 /// 是否有别的可见置顶窗口压在我们上面
 pub fn overlay_is_covered() -> bool {
     unsafe {
-        if TOPMOST_OWNER.0 == std::ptr::null_mut() {
+        if TOPMOST_OWNER.0 == std::ptr::null_mut() || crate::app::modal_dialog_open() {
             return false;
         }
         let mut h = GetWindow(TOPMOST_OWNER, GW_HWNDPREV);
@@ -898,6 +898,14 @@ pub fn overlay_is_covered() -> bool {
             // 否则 raise_owner 会把遮罩重新提到它上面，鼠标就点不到编辑框
             // （表现为无法用鼠标选中文本 / 调整插入光标）。
             if w != crate::textedit::editor_hwnd() && IsWindowVisible(w).as_bool() {
+                // 本进程自己的窗口（保存对话框、长截图工具条/预览等）压在遮罩上是正常的，
+                // 不能把全屏遮罩抬到它们上面。
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                if pid == std::process::id() {
+                    h = GetWindow(w, GW_HWNDPREV);
+                    continue;
+                }
                 let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
                 if ex & (WS_EX_TOPMOST.0 as isize) != 0 {
                     return true;

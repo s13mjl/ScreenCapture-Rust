@@ -306,7 +306,7 @@ pub fn run() -> i32 {
                 crate::util::img_to_clipboard(&img);
                 return exit_code::CLIPBOARD;
             }
-            crate::util::save_to_file(&img);
+            crate::util::save_to_file(&img, None);
             return exit_code::SAVE_FILE;
         } else if cap.starts_with("fullscreen") {
             let vr = window::virtual_screen();
@@ -325,7 +325,7 @@ pub fn run() -> i32 {
                 crate::util::img_to_clipboard(&img);
                 return exit_code::CLIPBOARD;
             }
-            crate::util::save_to_file(&img);
+            crate::util::save_to_file(&img, None);
             return exit_code::SAVE_FILE;
         } else if cap.starts_with("long") {
             crate::app::set_cmd(c);

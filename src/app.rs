@@ -4,6 +4,7 @@
 //! 0 未定义 / 1 点击关闭 / 2 右键 / 3 ESC / 4 复制RGB / 5 复制HEX / 6 复制CMYK
 //! 7 复制坐标 / 8 保存到文件 / 9 保存到剪贴板 / 10 参数错误
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::lang::Lang;
@@ -44,6 +45,20 @@ pub fn cmd() -> &'static Cmd {
 
 pub fn lang() -> Lang {
     cmd().lang
+}
+
+static MODAL_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// 是否有本进程打开的模态对话框（如保存路径对话框）正在运行。
+/// 开着期间，遮罩/长截图周期性的"置顶加固"定时器必须暂停抬升：
+/// 模态对话框自带消息循环，定时器仍会在同一线程上触发，
+/// 否则全屏置顶遮罩会被反复抬到对话框上面，把对话框彻底盖住。
+pub fn set_modal_dialog_open(on: bool) {
+    MODAL_DIALOG_OPEN.store(on, Ordering::Relaxed);
+}
+
+pub fn modal_dialog_open() -> bool {
+    MODAL_DIALOG_OPEN.load(Ordering::Relaxed)
 }
 
 /// 用于在窗口之间传递退出码

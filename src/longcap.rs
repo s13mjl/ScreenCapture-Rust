@@ -1029,7 +1029,7 @@ impl LongCap {
         // 否则用户在对话框里按 ESC 取消时，钩子会把这次 ESC 当成"退出长截图"
         // 发给主窗口，导致整个截图流程被意外终止。
         uninstall_keyboard_hook();
-        let saved = util::save_to_file(&img);
+        let saved = util::save_to_file(&img, Some(self.hwnd));
         install_keyboard_hook();
         if !saved {
             // 取消/失败：保持抓取进行中，用户可以继续滚动或再次保存
@@ -2026,31 +2026,10 @@ impl Handler for LongCap {
                 }
                 WM_TIMER => {
                     if wp.0 == TIMER_TOP {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                        // 主窗口刚被提到 TOPMOST 最前，会把独立预览窗口压到它下面
-                        // （遮罩区 alpha=120 会盖暗预览）。这里把预览重新提回最前。
-                        // 清理过期的状态提示
-                        if !self.notice.is_empty() {
-                            if let Some(until) = self.notice_until {
-                                if until <= std::time::Instant::now() {
-                                    self.notice.clear();
-                                    self.notice_until = None;
-                                    self.invalidate_all();
-                                }
-                            }
-                        }
-                        crate::longcap_bar::bring_to_front(self.bar_hwnd);
-                        if !self.preview_hwnd.is_invalid() {
+                        // 模态对话框（保存对话框）开着时不能抬升置顶窗口，否则会盖住对话框
+                        if !crate::app::modal_dialog_open() {
                             let _ = SetWindowPos(
-                                self.preview_hwnd,
+                                hwnd,
                                 Some(HWND_TOPMOST),
                                 0,
                                 0,
@@ -2058,6 +2037,30 @@ impl Handler for LongCap {
                                 0,
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                             );
+                            // 主窗口刚被提到 TOPMOST 最前，会把独立预览窗口压到它下面
+                            // （遮罩区 alpha=120 会盖暗预览）。这里把预览重新提回最前。
+                            // 清理过期的状态提示
+                            if !self.notice.is_empty() {
+                                if let Some(until) = self.notice_until {
+                                    if until <= std::time::Instant::now() {
+                                        self.notice.clear();
+                                        self.notice_until = None;
+                                        self.invalidate_all();
+                                    }
+                                }
+                            }
+                            crate::longcap_bar::bring_to_front(self.bar_hwnd);
+                            if !self.preview_hwnd.is_invalid() {
+                                let _ = SetWindowPos(
+                                    self.preview_hwnd,
+                                    Some(HWND_TOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
                         }
                         return LRESULT(0);
                     }
