@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PWSTR};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::GdiPlus::{
-    CombineModeReplace, CompositingModeSourceCopy, CompositingModeSourceOver,
+    CombineModeIntersect, CombineModeReplace, CompositingModeSourceCopy, CompositingModeSourceOver,
     CompositingQualityHighQuality, DashCapRound, DashStyleCustom, FillModeWinding, GdipAddPathArc,
     GdipAddPathEllipse, GdipAddPathLine, GdipAddPathLine2, GdipAddPathPolygon,
     GdipAddPathRectangle, GdipAddPathRectangleI, GdipCloneFontFamily, GdipClonePath,
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipGetFontCollectionFamilyCount, GdipGetFontCollectionFamilyList,
     GdipGetImageGraphicsContext, GdipGetPathLastPoint, GdipGetPathWorldBounds, GdipGraphicsClear,
     GdipMeasureString, GdipNewPrivateFontCollection, GdipPrivateAddMemoryFont, GdipResetClip,
-    GdipResetWorldTransform, GdipRotateMatrix, GdipScaleWorldTransform, GdipSetClipPath, GdipSetClipRectI, GdipSetCompositingMode,
+    GdipResetWorldTransform, GdipRestoreGraphics, GdipRotateMatrix, GdipSaveGraphics, GdipScaleWorldTransform, GdipSetClipPath, GdipSetClipRectI, GdipSetCompositingMode,
     GdipSetCompositingQuality, GdipSetInterpolationMode, GdipSetPenDashArray, GdipSetPenDashStyle,
     GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
     GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
@@ -223,12 +223,6 @@ impl Graphics {
     pub fn reset_clip(&self) {
         unsafe {
             let _ = GdipResetClip(self.g);
-        }
-    }
-
-    pub fn set_clip_path(&self, path: &Path) {
-        unsafe {
-            let _ = GdipSetClipPath(self.g, path.p, CombineModeReplace);
         }
     }
 
@@ -438,6 +432,24 @@ impl Graphics {
                     self.fill_rect(c, &Rect::new(bx * bs, by * bs, (ex - bx + 1) * bs, bs));
                 }
                 bx = ex + 1;
+            }
+        }
+    }
+
+    /// 在当前裁剪区与 `path` 的交集内铺马赛克块，结束后**恢复调用方原来的裁剪区**。
+    ///
+    /// 之前马赛克笔画直接 `GdipSetClipPath(Replace)` 再 `GdipResetClip`：
+    /// 前者会把调用方设的裁剪区（遮罩层"只在选区内绘制"）整个替换掉，
+    /// 后者又把裁剪彻底清空 —— 于是笔画一拖出选区，马赛克就画到选区外面
+    /// （选区外的压暗层上出现一条原图亮度的马赛克）。必须保存/恢复 Graphics 状态。
+    pub fn fill_blocks_clipped(&self, path: &Path, blocks: &BlockMap, area: &Rect) {
+        unsafe {
+            let mut state = 0u32;
+            let saved = GdipSaveGraphics(self.g, &mut state).0 == 0;
+            let _ = GdipSetClipPath(self.g, path.p, CombineModeIntersect);
+            self.fill_blocks(blocks, area);
+            if saved {
+                let _ = GdipRestoreGraphics(self.g, state);
             }
         }
     }

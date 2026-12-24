@@ -371,9 +371,10 @@ impl Shape {
             b.w.ceil() as i32 + 1,
             b.h.ceil() as i32 + 1,
         );
-        g.set_clip_path(&wide);
-        g.fill_blocks(blocks, &area);
-        g.reset_clip();
+        // 与调用方原有的裁剪区（遮罩层：只在选区内绘制）取交集，画完恢复原裁剪区。
+        // 旧写法 set_clip_path(Replace) + reset_clip 会把选区的裁剪清掉，
+        // 导致马赛克笔画从选区内往外拖时整条画到选区外面。
+        g.fill_blocks_clipped(&wide, blocks, &area);
     }
 
     fn paint_text(&self, g: &Graphics) {
